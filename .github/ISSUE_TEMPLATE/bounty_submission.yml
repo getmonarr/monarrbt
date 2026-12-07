@@ -1,5 +1,5 @@
 name: Bounty Bug Submission (Non-Security)
-description: Submit a reproducible non-security bug for ETH bounty consideration ($25–$75 tier; security bugs must use Private Advisories).
+description: Submit a reproducible non-security bug for the $1,000 / 45-day ETH pool (security bugs must use Private Advisories).
 title: "[Bounty]: "
 labels: ["bug", "bounty"]
 body:
@@ -9,10 +9,10 @@ body:
         **STOP if this is a security, privacy, SSRF, auth, hardlink-loss, or BEP-27 tracker-isolation bug:**
         Submit privately via [GitHub Private Security Advisories](https://github.com/getmonarr/monarrbt/security/advisories/new) instead. Public 0-day disclosure forfeits bounty eligibility.
 
-        Before submitting, read [BOUNTY.md](https://github.com/getmonarr/monarrbt/blob/main/BOUNTY.md) and [docs/BOUNTY_RUBRIC.md](https://github.com/getmonarr/monarrbt/blob/main/docs/BOUNTY_RUBRIC.md).
-        - Simple fixes (typos, docs wording, formatting, Clippy nits) are appreciated via PRs and credited in release notes, but pay **$0**.
+        **Active Pool:** `v0.1.0` 45-day Launch Window (**2026-12-07 00:00 UTC** – **2027-01-21 23:59 UTC**) — **\$1,000 USD total cap in ETH**, distributed by approved tier shares (`1 / 3 / 6 / 10` shares, capped at `$25 / $75 / $150 / $250` per bug). Read [BOUNTY.md](https://github.com/getmonarr/monarrbt/blob/main/BOUNTY.md) and [docs/BOUNTY_RUBRIC.md](https://github.com/getmonarr/monarrbt/blob/main/docs/BOUNTY_RUBRIC.md).
+        - Simple fixes (typos, docs wording, formatting, Clippy nits) are appreciated via PRs and credited in release notes, but earn **0 shares (\$0)**.
         - **Never post wallet addresses, passkeys, bearer tokens, passwords, or private `.torrent` files publicly.**
-        - `@getmonarr` retains **100% final decision authority** on tier assignment and payouts (assisted by AI rubric triage).
+        - `@getmonarr` retains **100% final decision authority** on share assignment and payouts (assisted by AI rubric triage).
 
   - type: input
     id: version
@@ -40,11 +40,11 @@ body:
   - type: dropdown
     id: self_tier
     attributes:
-      label: Self-assessed tier
-      description: Non-security issues generally map to Tier 1 ($25) or Tier 2 ($75). Tier 3 ($150) & Tier 4 ($250) bugs are almost always security/isolation issues and belong in Private Security Advisories.
+      label: Self-assessed tier & pool shares
+      description: Non-security issues generally map to Tier 1 (1 share) or Tier 2 (3 shares). Tier 3 (6 shares) & Tier 4 (10 shares) bugs are almost always security/isolation issues and belong in Private Security Advisories. Final payout = `min($25, $1,000 / total_approved_shares) * approved_shares`.
       options:
-        - "Tier 1 — Low ($25 ETH): Non-trivial functional / CLI / MCP / --qbit bug"
-        - "Tier 2 — Medium ($75 ETH): Crash/DoS, DB/resume corruption, or tracker timing flaw"
+        - "Tier 1 — Low (1 share, up to $25 ETH): Non-trivial functional / CLI / MCP / --qbit bug"
+        - "Tier 2 — Medium (3 shares, up to $75 ETH): Crash/DoS, DB/resume corruption, or tracker timing flaw"
         - "Unsure / Request Triage"
     validations:
       required: true
@@ -85,5 +85,5 @@ body:
           required: true
         - label: This is NOT a typo, documentation wording fix, formatting edit, lint warning, or unverified scanner dump.
           required: true
-        - label: I removed all passkeys, tokens, passwords, private `.torrent` data, and public crypto wallet addresses; I understand `@getmonarr` has final authority over bounty tier decisions.
+        - label: I removed all passkeys, tokens, passwords, private `.torrent` data, and public crypto wallet addresses; I understand `@getmonarr` has final authority over share/payout decisions and the 45-day pool is capped at $1,000 total.
           required: true

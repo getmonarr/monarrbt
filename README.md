@@ -8,7 +8,7 @@
 [![Rust: 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org/)
 [![#![forbid(unsafe_code)]](https://img.shields.io/badge/%23!%5Bforbid(unsafe__code)%5D-enforced-brightgreen.svg)](docs/ARCHITECTURE.md)
 [![Private Trackers Only](https://img.shields.io/badge/trackers-private%20only%20(zero%20DHT%2FPEX%2FLSD)-critical.svg)](docs/TRACKER_COMPLIANCE.md)
-[![Bug Bounty: $25-$250 ETH](https://img.shields.io/badge/bug%20bounty-%2425--%24250%20ETH-blueviolet.svg)](BOUNTY.md)
+[![Bug Bounty: $1,000 ETH Pool](https://img.shields.io/badge/bug%20bounty-%241%2C000%20ETH%20pool-blueviolet.svg)](BOUNTY.md)
 
 `monarr-bt` is a standalone, single-binary BitTorrent engine (`Monarr/0.1.0`, Peer-ID prefix `-MN0100-`) built for **private-tracker safety**, **hardlink-preserving NAS deployments**, and **agentic automation** via the Model Context Protocol ([MCP](docs/MCP_GUIDE.md)).
 
@@ -258,6 +258,6 @@ cosign verify \
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Development workflow, non-negotiable compliance invariants, & tracker whitelist process |
 | [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) | Contributor Covenant v2.1 |
 | [SECURITY.md](SECURITY.md) | Vulnerability disclosure policy and security architecture summary |
-| [BOUNTY.md](BOUNTY.md) | Tiered ETH bug bounty program (\$25–\$250) and payout terms |
+| [BOUNTY.md](BOUNTY.md) | **\$1,000** 45-day capped proportional ETH bounty pool (`2026-12-07`–`2027-01-21 UTC`, `1–10` shares, up to \$25–\$250/bug) |
 | [docs/BOUNTY_RUBRIC.md](docs/BOUNTY_RUBRIC.md) | Strict 100-point AI-gradable bounty triage rubric & JSON schema |
 | [LICENSE-MIT](LICENSE-MIT) / [LICENSE-APACHE](LICENSE-APACHE) | Dual-licensed under MIT OR Apache-2.0 |

@@ -1,30 +1,53 @@
 # Bug Bounty Policy (`monarr-bt`)
 
-`monarr-bt` maintains a tiered, cryptocurrency-funded bug bounty program to reward independent researchers who uncover **real, reproducible functional, reliability, security, and private-tracker compliance defects**.
+`monarr-bt` runs a **hard-capped proportional ETH bug bounty pool** to reward independent researchers who uncover **real, reproducible functional, reliability, security, and private-tracker compliance defects**.
 
 > [!IMPORTANT]
-> **Simple fixes are appreciated, not paid.** Typo corrections, documentation wording improvements, formatting tweaks, Clippy/style nits, and cosmetic PRs are always welcome via [CONTRIBUTING.md](CONTRIBUTING.md) and credited in [CHANGELOG.md](CHANGELOG.md), but **bounties start at \$25 in ETH for reproducible non-trivial bugs** and exclude simple cleanups.
+> **Simple fixes are appreciated, not paid.** Typo corrections, documentation wording improvements, formatting tweaks, Clippy/style nits, and cosmetic PRs are always welcome via [CONTRIBUTING.md](CONTRIBUTING.md) and credited in [CHANGELOG.md](CHANGELOG.md), but **bounties exclude simple cleanups**.
 >
-> **Maintainer Final Authority:** Automated AI triage using [docs/BOUNTY_RUBRIC.md](docs/BOUNTY_RUBRIC.md) produces a structured recommendation only. The project maintainer (`@getmonarr`) holds **100% final, sole discretion** over eligibility, severity grading, score overrides, duplicate resolution, payout approval, and settlement network selection.
+> **Maintainer Final Authority:** Automated AI triage using [docs/BOUNTY_RUBRIC.md](docs/BOUNTY_RUBRIC.md) produces a structured recommendation only. The project maintainer (`@getmonarr`) holds **100% final, sole discretion** over eligibility, severity grading, share assignment, duplicate resolution, payout approval, and settlement network selection.
 
 ---
 
-## Reward Tiers (Paid in Ether / ETH)
+## Active Launch Pool: `v0.1.0` (45-Day Epoch)
 
-All payouts are denominated in **USD spot value at the time of payout** and settled in **Ether (`ETH`)**. To prevent gas fees from eroding lower tiers, `@getmonarr` supports payout via **Ethereum Mainnet** or an agreed low-fee Ethereum L2 (**Base**, **Arbitrum**, or **Optimism**).
+| Parameter | Value |
+|---|---|
+| **Pool Cap (Total Epoch Maximum)** | **\$1,000 USD** equivalent in Ether (`ETH`) — hard ceiling across the entire window |
+| **Window Duration** | **45 days** |
+| **Opens** | **2026-12-07 00:00 UTC** |
+| **Closes** | **2027-01-21 23:59 UTC** *(reports received after close apply to the next announced epoch, if renewed)* |
+| **Settlement Asset & Networks** | **Ether (`ETH`)** at payout-time USD spot value on **Ethereum Mainnet** or an agreed L2 (**Base**, **Arbitrum**, or **Optimism**) |
 
-| Tier | Priority | Payout (ETH equiv.) | Qualifying Scope & Representative Examples |
-|---|---|---|---|
-| **Tier 1** | **Low** | **\$25** | Reproducible, non-trivial functional bugs (not typos or lints): real CLI flag regressions, MCP tool schema/response bugs breaking automation, `--qbit` `/api/v2/*` compatibility defects breaking Sonarr/Radarr/`cross-seed`, or false-green `monarr-bt doctor` compliance checks. |
-| **Tier 2** | **Medium** | **\$75** | Reliability, DoS, state-integrity, or tracker-protocol manners flaws: daemon panics/crashes on malformed peer/tracker/config input, resume-file corruption (`0600` atomic persistence bugs), SQLite `EXCLUSIVE` lock stalls wedging control planes, or tracker announce defects (violating `min_interval`, dropping `event=stopped&numwant=0` on clean `SIGTERM`, double `event=completed`). |
-| **Tier 3** | **High** | **\$150** | Boundary & data-safety bypasses: bypassing `net_guard` SSRF restrictions to probe LAN/RFC1918/metadata endpoints, `download_roots` path-traversal escape, `SafeHardlink` deletion bugs unlinking `nlink > 1` media siblings (or piece-writes mutating hardlinks without `break_hardlink_cow`), bypassing `[mcp]` two-phase `confirm_token` or untrusted-data fencing, or bypassing `/mcp` or `/api/v2/*` authentication, rate limiting, or CSRF checks. |
-| **Tier 4** | **Critical** | **\$250** | Catastrophic exploitation or **Private-Tracker Catastrophe**: Remote Code Execution (RCE), arbitrary host file overwrite/deletion outside `download_roots`, full remote unauthenticated daemon takeover, OR proving a default release build (`PUBLIC_DISCOVERY_COMPILED == false`) leaks a private torrent's `info_hash`/passkey over DHT/PEX/LSD/BEP-9/WebSeeds/external DNS, admits a `private=0` torrent/magnet under `require_private_torrents = true`, bypasses `use_default_strict_whitelist = true`, spoofs compile-time wire identity (`Monarr/X.Y.Z` / `-MNxxxx-`), or fabricates tracker byte counters. |
+---
+
+## Tier Weights & Per-Bug Maximum Caps
+
+Each approved submission earns **pool shares** according to its verified severity tier (capped individually at `$25` per share so a single minor bug can never drain the pool):
+
+| Tier | Priority | Share Weight | Max Per-Bug Cap | Qualifying Scope & Representative Examples |
+|---|---|---|---|---|
+| **Tier 1** | **Low** | **1 share** | **\$25** | Reproducible, non-trivial functional bugs (not typos or lints): real CLI flag regressions, MCP tool schema/response bugs breaking automation, `--qbit` `/api/v2/*` compatibility defects breaking Sonarr/Radarr/`cross-seed`, or false-green `monarr-bt doctor` compliance checks. |
+| **Tier 2** | **Medium** | **3 shares** | **\$75** | Reliability, DoS, state-integrity, or tracker-protocol manners flaws: daemon panics/crashes on malformed peer/tracker/config input, resume-file corruption (`0600` atomic persistence bugs), SQLite `EXCLUSIVE` lock stalls wedging control planes, or tracker announce defects (violating `min_interval`, dropping `event=stopped&numwant=0` on clean `SIGTERM`, double `event=completed`). |
+| **Tier 3** | **High** | **6 shares** | **\$150** | Boundary & data-safety bypasses: bypassing `net_guard` SSRF restrictions to probe LAN/RFC1918/metadata endpoints, `download_roots` path-traversal escape, `SafeHardlink` deletion bugs unlinking `nlink > 1` media siblings (or piece-writes mutating hardlinks without `break_hardlink_cow`), bypassing `[mcp]` two-phase `confirm_token` or untrusted-data fencing, or bypassing `/mcp` or `/api/v2/*` auth, rate limiting, or CSRF checks. |
+| **Tier 4** | **Critical** | **10 shares** | **\$250** | Catastrophic exploitation or **Private-Tracker Catastrophe**: Remote Code Execution (RCE), arbitrary host file overwrite/deletion outside `download_roots`, full remote unauthenticated daemon takeover, OR proving a default release build (`PUBLIC_DISCOVERY_COMPILED == false`) leaks a private torrent's `info_hash`/passkey over DHT/PEX/LSD/BEP-9/WebSeeds/external DNS, admits a `private=0` torrent/magnet under `require_private_torrents = true`, bypasses `use_default_strict_whitelist = true`, spoofs compile-time wire identity (`Monarr/X.Y.Z` / `-MNxxxx-`), or fabricates tracker byte counters. |
+
+### Capped Proportional Payout Formula
+
+After the **45-day window** closes on **2027-01-21 23:59 UTC**, sum the approved shares ($S = \sum \text{shares}_i$) across all eligible submissions received during the window (`40` total shares at full face value equals **\$1,000**):
+
+- **If $S \le 40$ shares (Under-Subscribed):**
+  Every approved submission pays its full per-bug cap (`$25 × shares_i` → **\$25 / \$75 / \$150 / \$250**). Unused pool balance remains with `@getmonarr` (and may roll over into future epochs).
+- **If $S > 40$ shares (Over-Subscribed):**
+  The **\$1,000** pool is split strictly proportionally by shares so total disbursement never exceeds **\$1,000**:
+  $$\text{per\_share} = \frac{\$1{,}000}{S}, \qquad \text{payout}_i = \text{per\_share} \times \text{shares}_i$$
+  *Example:* If `S = 80` total shares are approved (`2 ×` over-subscribed), each share is worth **\$12.50**: Tier 4 (`10` shares) pays **\$125**, Tier 3 (`6` shares) pays **\$75**, Tier 2 (`3` shares) pays **\$37.50**, and Tier 1 (`1` share) pays **\$12.50** (sum = **\$1,000.00**).
 
 ---
 
 ## What Pays \$0 (Out of Scope / Exclusions)
 
-The following submissions are ineligible for ETH payouts regardless of polish:
+The following submissions earn **0 shares (\$0)** regardless of polish:
 
 1. **Simple Fixes & Polish:** Typos, grammar fixes, documentation tweaks, code formatting, Clippy/compiler lint cleanups, and minor refactors without an underlying bug.
 2. **Non-Reproducible or Theoretical Claims:** Reports without a deterministic proof of concept (failing `cargo test`, minimal replay script, HTTP trace, or PCAP) against an unmodified release binary or `main`.
@@ -35,7 +58,7 @@ The following submissions are ineligible for ETH payouts regardless of polish:
 
 ---
 
-## How to Submit & AI Triage Workflow
+## How to Submit & Epoch Settlement Lifecycle
 
 ### 1. Choose the Correct Channel
 - **Security, privacy, SSRF, auth, or BEP-27 tracker-isolation bugs (Tier 2–4 & any security-sensitive Tier 1):**
@@ -46,12 +69,12 @@ The following submissions are ineligible for ETH payouts regardless of polish:
 ### 2. Required Evidence & Privacy Hygiene
 - Include exact `monarr-bt --version` (or Docker image digest), redacted TOML configuration, root-cause file/line pointers if known, and a minimal deterministic reproducer.
 - **Never share real tracker passkeys, bearer tokens, passwords, private `.torrent` files, or personal/PII data.** Use synthetic `.torrent` fixtures or the local lab ([scripts/bt_interop_lab/](scripts/bt_interop_lab/run_interop.sh)).
-- **Do not post wallet addresses in public issues or PRs.** Payout wallet coordination happens privately only after approval.
+- **Do not post wallet addresses in public issues or PRs.** Payout wallet coordination happens privately only after epoch tallying and approval.
 
-### 3. Evaluation & Payout Lifecycle
-1. **AI Rubric Assessment:** Every valid report is scored objectively against [docs/BOUNTY_RUBRIC.md](docs/BOUNTY_RUBRIC.md) (`0–100` across Impact, Exploitability, Blast Radius, and Proof Quality, subject to mandatory binary gates and hard impact ceilings).
-2. **Maintainer Review & Final Decision:** `@getmonarr` reviews both the underlying reproduction and the AI scorecard, then confirms, adjusts, or declines the recommended tier.
-3. **Fix Verification & Settlement:** Payouts are sent in **ETH** (mainnet or agreed Ethereum L2) after the fix is merged and verified on `main` (or included in a patched release for security advisories), and the researcher provides a valid non-sanctioned payout address privately.
+### 3. Evaluation & End-of-Window Settlement
+1. **Continuous AI Rubric Triage:** Every valid report submitted between **2026-12-07** and **2027-01-21 UTC** is graded against [docs/BOUNTY_RUBRIC.md](docs/BOUNTY_RUBRIC.md) and assigned provisional shares (`1`, `3`, `6`, or `10`) upon `@getmonarr`'s approval.
+2. **45-Day Window Close & Share Tally (`2027-01-21 23:59 UTC`):** Within **14 days** of window close (after approved fixes are merged/verified on `main`), `@getmonarr` finalizes the total share count $S$ and per-share USD value `min($25, $1,000 / S)`.
+3. **ETH Settlement:** Each researcher privately supplies a non-sanctioned Ethereum Mainnet or agreed L2 address (**Base**, **Arbitrum**, or **Optimism**) and receives their ETH payout at spot rate.
 
 ---
 
@@ -60,4 +83,4 @@ The following submissions are ineligible for ETH payouts regardless of polish:
 - Good-faith security research conducted strictly against local test instances, [scripts/bt_interop_lab/](scripts/bt_interop_lab/docker-compose.yml), or your own isolated test infrastructure in accordance with this policy is authorized and welcomed.
 - Never target real private trackers, third-party users, or live production infrastructure you do not own.
 - Recipients are solely responsible for any local tax reporting obligations associated with bounty payouts. Payouts cannot be made where prohibited by applicable sanctions or law.
-- `@getmonarr` may modify, pause, or update bounty tiers and [docs/BOUNTY_RUBRIC.md](docs/BOUNTY_RUBRIC.md) at any time for future submissions.
+- `@getmonarr` may adjust pool size, extend/close future epochs, or update [docs/BOUNTY_RUBRIC.md](docs/BOUNTY_RUBRIC.md) for subsequent windows (changes never retroactively reduce shares already finally approved within the active window beyond the documented `$1,000` proportional pool cap).
