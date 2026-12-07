@@ -36,7 +36,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
       (! readelf -d /out/monarr-bt | grep -q "NEEDED") && /out/monarr-bt --version \
     '
 
-FROM alpine:3.21 AS runtime
+FROM alpine:3.25 AS runtime
 
 LABEL org.opencontainers.image.title="monarr-bt" \
       org.opencontainers.image.description="Standalone private-tracker BitTorrent daemon and MCP control plane" \
