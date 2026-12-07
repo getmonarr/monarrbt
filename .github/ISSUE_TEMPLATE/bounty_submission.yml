@@ -1,0 +1,89 @@
+name: Bounty Bug Submission (Non-Security)
+description: Submit a reproducible non-security bug for ETH bounty consideration ($25–$75 tier; security bugs must use Private Advisories).
+title: "[Bounty]: "
+labels: ["bug", "bounty"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **STOP if this is a security, privacy, SSRF, auth, hardlink-loss, or BEP-27 tracker-isolation bug:**
+        Submit privately via [GitHub Private Security Advisories](https://github.com/getmonarr/monarrbt/security/advisories/new) instead. Public 0-day disclosure forfeits bounty eligibility.
+
+        Before submitting, read [BOUNTY.md](https://github.com/getmonarr/monarrbt/blob/main/BOUNTY.md) and [docs/BOUNTY_RUBRIC.md](https://github.com/getmonarr/monarrbt/blob/main/docs/BOUNTY_RUBRIC.md).
+        - Simple fixes (typos, docs wording, formatting, Clippy nits) are appreciated via PRs and credited in release notes, but pay **$0**.
+        - **Never post wallet addresses, passkeys, bearer tokens, passwords, or private `.torrent` files publicly.**
+        - `@getmonarr` retains **100% final decision authority** on tier assignment and payouts (assisted by AI rubric triage).
+
+  - type: input
+    id: version
+    attributes:
+      label: monarr-bt version & wire identity
+      description: Output of `monarr-bt --version` or commit SHA (`main`).
+      placeholder: "monarr-bt 0.1.0 (wire: Monarr/0.1.0, peer_id: -MN0100-)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: subsystem
+    attributes:
+      label: Affected subsystem
+      options:
+        - BitTorrent Engine / Tracker Wire Protocol
+        - MCP Server / CLI (serve, status, doctor, mcp)
+        - qBittorrent API v2 Shim (--qbit)
+        - Storage / Hardlinks / SQLite Resume
+        - Docker Packaging / Interop Lab / CI
+        - Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: self_tier
+    attributes:
+      label: Self-assessed tier
+      description: Non-security issues generally map to Tier 1 ($25) or Tier 2 ($75). Tier 3 ($150) & Tier 4 ($250) bugs are almost always security/isolation issues and belong in Private Security Advisories.
+      options:
+        - "Tier 1 — Low ($25 ETH): Non-trivial functional / CLI / MCP / --qbit bug"
+        - "Tier 2 — Medium ($75 ETH): Crash/DoS, DB/resume corruption, or tracker timing flaw"
+        - "Unsure / Request Triage"
+    validations:
+      required: true
+
+  - type: textarea
+    id: root_cause
+    attributes:
+      label: Bug description & expected vs actual behavior
+      description: Explain clearly what invariant broke, affected file/symbol paths (if known), and why this is a real functional/reliability bug (not a typo/style issue).
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Deterministic reproduction proof (Mandatory)
+      description: Paste an exact minimal `cargo test`, HTTP/MCP request sequence, CLI commands, or sanitized log/PCAP showing deterministic reproduction on an unmodified build.
+      placeholder: |
+        1. Start `monarr-bt serve --config ...`
+        2. Send exact request / run `cargo test ...`
+        3. Observed error / crash vs expected behavior ...
+    validations:
+      required: true
+
+  - type: input
+    id: pr_link
+    attributes:
+      label: Optional fix PR or test branch
+      description: If you already opened a PR with a regression test or fix, link it here.
+      placeholder: "https://github.com/getmonarr/monarrbt/pull/..."
+
+  - type: checkboxes
+    id: acknowledgements
+    attributes:
+      label: Eligibility, safety & privacy confirmations
+      options:
+        - label: This is NOT a security, privacy, SSRF, auth, or tracker-leak vulnerability (those were routed to Private Security Advisories).
+          required: true
+        - label: This is NOT a typo, documentation wording fix, formatting edit, lint warning, or unverified scanner dump.
+          required: true
+        - label: I removed all passkeys, tokens, passwords, private `.torrent` data, and public crypto wallet addresses; I understand `@getmonarr` has final authority over bounty tier decisions.
+          required: true

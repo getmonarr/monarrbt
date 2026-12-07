@@ -6,3 +6,6 @@ contact_links:
   - name: Private-Tracker Compliance Documentation
     url: https://github.com/getmonarr/monarrbt/blob/main/docs/TRACKER_COMPLIANCE.md
     about: Review the BEP compliance matrix, announce state machine, and compile-time wire identity specifications.
+  - name: Bug Bounty Program & Grading Rubric ($25-$250 ETH)
+    url: https://github.com/getmonarr/monarrbt/blob/main/BOUNTY.md
+    about: View the tiered ETH bounty rules, exclusions, and AI-gradable scoring rubric (security bugs go to Private Advisories).

@@ -8,6 +8,8 @@ Please report all suspected vulnerabilities privately using **GitHub Private Sec
 
 - **Private Security Advisory URL:** https://github.com/getmonarr/monarrbt/security/advisories/new
 
+> **ETH Bug Bounty Program:** Verified security, privacy, hardlink-safety, and BEP-27 tracker-isolation vulnerabilities reported privately through this channel are eligible for **\$25–\$250 in Ether (ETH)** under [BOUNTY.md](BOUNTY.md), triaged with the deterministic scoring standard in [docs/BOUNTY_RUBRIC.md](docs/BOUNTY_RUBRIC.md) with final tier authority held by `@getmonarr`.
+
 ### What to Include in a Report
 
 To help us reproduce and triage quickly, please include:
