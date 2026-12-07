@@ -1,0 +1,54 @@
+[package]
+name = "monarr-bt-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Standalone private-tracker BitTorrent daemon, MCP control plane, and qBittorrent WebAPI v2 shim"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "monarr-bt"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+base64.workspace = true
+chrono.workspace = true
+clap.workspace = true
+hex.workspace = true
+monarr-bt = { workspace = true, default-features = false }
+monarr-core.workspace = true
+monarr-db.workspace = true
+monarr-kernel.workspace = true
+monarr-metainfo.workspace = true
+monarr-mcp.workspace = true
+monarr-qbit-compat.workspace = true
+monarr-storage.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = { version = "0.1", default-features = false }
+
+[dev-dependencies]
+tower.workspace = true

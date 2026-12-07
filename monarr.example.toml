@@ -1,0 +1,486 @@
+# Monarr Example Configuration (safe defaults, all operational policies configurable)
+
+[general]
+instance_name = "monarr"
+data_dir = "./monarr-data"
+log_level = "info"
+log_json = false
+shutdown_timeout_secs = 15
+# Refuse runtime module toggles, config patches, and transfer/library mutations via REST & MCP.
+lock_runtime_mutations = false
+allow_tv_mutations_in_shadow = false
+allow_movie_mutations_in_shadow = false
+
+# Runtime feature toggles — turn any compiled module on or off cleanly.
+[modules]
+indexers = true
+bt_native = true
+bt_external = true
+usenet = false
+media_tv = true
+media_movies = true
+media_subtitles = false
+media_feeds = false
+crossseed = true
+guardian = true
+racer = false
+transcode = false
+integrity = false
+collections = false
+policy_sync = false
+requests = false
+retention = false
+notifications = false
+live_tv = false
+horizon = true
+mediaserver = true
+plex = true
+web = true
+mcp = true
+
+[web]
+bind_addr = "127.0.0.1:8787"
+enable_ui = true
+enable_mcp_http = true
+# Opt-in qBittorrent WebUI API v2 compatibility shim at /qbit/api/v2/...
+enable_qbit_compat = false
+# Opt-in Sonarr v3 & Radarr v3 compatibility REST shims:
+enable_sonarr_compat = false
+enable_radarr_compat = false
+# Disable auth_token prompt for direct RFC1918/loopback LAN clients (Sonarr/Radarr style):
+auth_bypass_local_lan = false
+# auth_token = "set-a-long-random-token-if-binding-lan"
+# Autonomous AGY incident research & root-cause remediation for live warnings/faults:
+assistant_auto_triage = true
+assistant_auto_repair = true
+assistant_triage_cooldown_secs = 1800
+assistant_triage_max_per_hour = 6
+assistant_allow_ui_merge = false
+
+[mcp]
+enable_stdio = true
+enable_http = true
+http_path = "/mcp"
+# When true, all mutating MCP tools fail closed with a policy error.
+read_only = false
+require_explicit_confirm_for_destructive = true
+# Fence/sanitize untrusted external strings (torrent names, tracker messages, indexer titles).
+fence_untrusted_data = true
+
+[storage]
+download_roots = ["./monarr-data/downloads"]
+media_roots = ["./monarr-data/media"]
+staging_dir = "./monarr-data/staging"
+# hardlink | hardlink_or_copy | copy | move
+import_mode = "hardlink_or_copy"
+# safe_hardlink | torrent_only | force_delete
+delete_policy = "safe_hardlink"
+preserve_hardlinks_default = true
+
+[bt_native]
+# --- Core & Identity ---
+listen_addr = "0.0.0.0:6881"
+download_dir = "./monarr-data/downloads/bt"
+resume_dir = "./monarr-data/bt-resume"
+peer_id_prefix = "-MN0100-"
+user_agent = "Monarr/0.1.0"
+# Enable global default share ratio/seeding-time limits for newly admitted torrents:
+default_share_limits_enabled = false
+
+# --- Private Tracker & Whitelist Gate ---
+# BEP-27 `private=1` is ALWAYS enforced (DHT/PEX/LSD/WebSeeds are hard-disabled on private torrents).
+# "auto" (engage strict private mode when private torrents or approved trackers exist) | "always_strict" | "public_allowed"
+private_tracker_mode = "auto"
+# Explicit private tracker domains approved by staff for native_bt (empty = strict-whitelist trackers blocked fail-closed).
+# WARNING: Do NOT add BTN (`broadcasthe.net`) or PTP unless explicitly whitelisted by tracker staff — route them via `[clients.tracker_routes]` to qBittorrent.
+approved_private_trackers = []
+# Reject non-private torrents (`private=0`) and `magnet:` links at admission:
+require_private_torrents = false
+# Enforce the built-in strict-whitelist domain blocklist (BTN/PTP) unless listed in `approved_private_trackers`:
+use_default_strict_whitelist = true
+# Additional tracker domains blocked from being contacted by `native_bt` (unless listed in `approved_private_trackers`):
+blocked_trackers = []
+# Public-only peer discovery toggles (ignored on private=1 torrents and under `private_tracker_mode = "always_strict"`):
+enable_dht_public = true
+enable_pex_public = true
+enable_lsd_public = false
+# BEP-42 IP-bound DHT node ID validation and /24 Sybil bucket cap:
+enable_bep42_dht = true
+# Opt-in BEP-19 HTTP WebSeeds for public non-strict torrents (always disabled on private/strict torrents):
+enable_webseeds_public = false
+announce_timeout_secs = 15
+shutdown_announce_timeout_secs = 5
+
+# --- Network Guard, VPN & Transport ---
+# Block private/loopback/link-local/CGNAT IPs and ports <1024 on public announces, redirects, DHT, PEX, and outbound dials:
+ssrf_mitigation = true
+# VPN kill-switch: bind ALL BitTorrent TCP/UDP/tracker sockets to a specific interface (`SO_BINDTODEVICE`/`IP_BOUND_IF`).
+# Fail-closed if the interface is missing or down; auto-disables UPnP/NAT-PMP port mapping.
+# bind_interface = "wg0"
+# Fail-closed SOCKS5/SOCKS5h proxy tunneling all TCP peer/tracker traffic and blocking UDP trackers, DHT, and uTP.
+# Auto-disables port mapping and dual-stack IP announce hints.
+# proxy_url = "socks5h://127.0.0.1:1080"
+# Opt-in UPnP IGD / NAT-PMP port mapping for incoming reachability (auto-disabled when `bind_interface` or `proxy_url` is set):
+enable_port_mapping = false
+# Enable uTP (BEP-29) peer transport alongside TCP (auto-disabled under `proxy_url`):
+enable_utp = true
+# Maximum concurrent active uTP peers across all torrents:
+max_utp_peers = 150
+# MSE/PE protocol encryption policy: "prefer" | "require" | "allow" | "disabled"
+encryption_mode = "prefer"
+# Report complementary global IPv6/IPv4 address on dual-stack HTTP announces (BEP-7; auto-disabled under `proxy_url`):
+announce_dual_stack_ip = true
+# Optional explicit global IPv4/IPv6 overrides for BEP-7 dual-stack tracker hints:
+# announce_ipv4 = "203.0.113.10"
+# announce_ipv6 = "2001:db8::1"
+
+# --- Disk & Performance Safeguards ---
+# Issue `file.sync_data()` before marking downloads complete and announcing completion:
+fsync_on_complete = true
+# Minimum free disk reserve (GiB) required beyond remaining torrent bytes before admitting a new transfer (`<= 0.0` disables):
+min_free_disk_gib = 1.0
+max_peers_per_torrent = 50
+# Outbound peer dial rate cap in connections/second (0 = unlimited):
+connection_speed_per_sec = 0
+# Maximum concurrent half-open outbound TCP+handshake dials (0 = unlimited):
+max_half_open_connections = 0
+# Outbound DHT UDP packet budget in bytes/second (0 = unlimited):
+dht_upload_rate_limit_bps = 0
+# Minimum interval in seconds between slow-peer turnover evictions:
+peer_turnover_interval_secs = 5
+# Interval in seconds between JSONL telemetry snapshots in `resume_dir/telemetry.jsonl`:
+telemetry_interval_secs = 60
+
+[clients]
+# native_bt | qbittorrent | transmission
+default_backend = "native_bt"
+# Bounded automatic tracker reannounce for newly added torrents reporting unregistered status:
+auto_reannounce_unregistered = false
+reannounce_grace_secs = 300
+
+# Route strict-whitelist private trackers to an external whitelisted client:
+[clients.tracker_routes]
+# "passthepopcorn.me" = "qbittorrent"
+# "broadcasthe.net" = "qbittorrent"
+
+# [clients.qbittorrent]
+# id = "primary-qbit"
+# url = "http://127.0.0.1:8080"
+# username = "admin"
+# password = "change-me"
+# default_category = "monarr"
+# When true, adapter refuses all transfer mutations (add/pause/resume/recheck/remove) fail-closed.
+# read_only = false
+# Bounded concurrency for per-torrent file/tracker hydration during exhaustive audits.
+# audit_concurrency = 4
+
+# Additional qBittorrent instances for multi-seedbox setups:
+# [[clients.qbittorrent_instances]]
+# id = "seedbox-2"
+# url = "http://10.0.0.2:8080"
+# username = "admin"
+# password = "change-me"
+
+# [clients.transmission]
+# url = "http://127.0.0.1:9091/transmission/rpc"
+# username = "transmission"
+# password = "change-me"
+
+# [[indexers]]
+# id = "example-torznab"
+# name = "Example Tracker"
+# kind = "torznab" # torznab | newznab | gazelle | unit3d
+# url = "https://tracker.example/api"
+# api_key = "your-api-key"
+# enabled = true
+# requests_per_minute = 30
+# burst = 5
+# priority = 10
+
+[media]
+tv_root = "./monarr-data/media/tv"
+movie_root = "./monarr-data/media/movies"
+music_root = "./monarr-data/media/music"
+book_root = "./monarr-data/media/books"
+# Additional media library root directories scanned during auto-discovery:
+# discovery_roots = ["/data/Library/TV", "/data/Library/Movies"]
+subtitle_languages = ["en"]
+rss_sync_interval_secs = 900
+auto_import_on_complete = true
+# Standardized per-domain automation & download categories:
+tv_automation_enabled = false
+tv_automation_dry_run = true
+tv_download_category = "tv"
+movie_automation_enabled = false
+movie_automation_dry_run = true
+movie_download_category = "movies"
+# Optional Plex section IDs for targeted refresh on TV/Movie import:
+# plex_tv_section_ids = [2, 6]
+# plex_movie_section_ids = [1]
+# Native metadata & unified same-origin artwork cache (recommended: set TMDB key via Web UI Vault `media.tmdb_api_key`):
+artwork_cache_max_mb = 64
+artwork_sidecar_read = true
+artwork_sidecar_write = false
+metadata_backfill_enabled = true
+metadata_refresh_interval_secs = 86400
+
+# Optional read-only shadow ingestion from existing local *arr instances:
+# [[arr_sync]]
+# id = "prowlarr-local"
+# name = "Prowlarr"
+# kind = "prowlarr" # prowlarr | sonarr | radarr | lidarr | readarr | bazarr
+# url = "http://127.0.0.1:9696"
+# api_key = "your-prowlarr-api-key"
+# enabled = true
+# sync_indexers = true
+# sync_library = false
+#
+# [[arr_sync]]
+# id = "sonarr-local"
+# name = "Sonarr"
+# kind = "sonarr"
+# url = "http://127.0.0.1:8989"
+# api_key = "your-sonarr-api-key"
+# enabled = true
+# sync_indexers = false
+# sync_library = true
+#
+# [[arr_sync]]
+# id = "radarr-local"
+# name = "Radarr"
+# kind = "radarr"
+# url = "http://127.0.0.1:7878"
+# api_key = "your-radarr-api-key"
+# enabled = true
+# sync_indexers = false
+# sync_library = true
+
+[crossseed]
+enabled_on_complete = true
+# Automatically fetch & cross-seed matching IRC/RSS ReleaseAnnounced events:
+enabled_on_announce = false
+allow_partial_match = true
+verify_pieces_before_inject = true
+inject_paused = false
+skip_hash_check_on_verified = false
+link_dir = "./monarr-data/cross-seeds"
+category = "cross-seed"
+max_size_diff_bytes = 5242880
+
+[guardian]
+dry_run = true
+# When true, refuse dry_run = false overrides via REST or MCP.
+lock_dry_run = false
+# Explicit opt-in for scheduled background pruning (default false = surface proposals for manual approval).
+# Scheduled auto-pruning only executes when auto_prune = true, dry_run = false, and lock_dry_run = false.
+auto_prune = false
+enforce_hnr = true
+check_interval_secs = 3600
+default_min_seed_hours = 72.0
+default_min_ratio = 1.0
+default_delete_policy = "safe_hardlink"
+prune_unregistered = true
+# Grace period after added_at before unregistered tracker status is eligible for prune.
+unregistered_grace_secs = 300
+# Tags whose torrents are protected from pruning.
+protected_tags = ["cross-seed", "keep"]
+# Hydrate per-torrent file lists and tracker statuses from external clients during audit.
+exhaustive_client_audit = false
+# Retention window for persisted guardian_audit_log rows.
+audit_retention_days = 14
+
+# [[guardian.tracker_rules]]
+# tracker_domain = "passthepopcorn.me"
+# min_seed_hours = 72.0
+# min_ratio = 1.0
+# bonus_point_keep = true
+
+[maker]
+default_private = true
+created_by = "Monarr/0.1.0"
+
+[mediaserver]
+server_name = "Monarr Media"
+enable_web_player = true
+enable_jellyfin_compat = true
+enable_dlna = false
+ffmpeg_bin = "ffmpeg"
+# none | vaapi | qsv | nvenc | video_toolbox
+hw_accel = "none"
+
+[plex]
+enabled = false
+# url = "http://127.0.0.1:32400"
+# token = "${secret:plex.token}"
+# sections = [2, 6]
+scan_debounce_secs = 8
+sync_interval_secs = 21600
+session_poll_fallback_secs = 30
+# "fallback" | "prefer_plex" | "off"
+artwork_mode = "fallback"
+artwork_cache_max_mb = 64
+defer_maintenance_during_streams = true
+mask_usernames_in_ui = false
+log_player_ips = false
+
+# [[plex.path_mappings]]
+# monarr_prefix = "/data/tv"
+# plex_prefix = "/share/Media/TV"
+
+# ---- Full *arr Ecosystem Module Configuration ----
+
+[arr.transcode]
+dry_run = true
+target_codec = "hevc"
+copy_on_write_on_hardlink = true
+respect_hnr_lock = true
+
+[arr.integrity]
+scan_interval_secs = 86400
+trigger_reacquire_on_corrupt = false
+
+[arr.collections]
+apply_overlays = false
+dry_run = true
+
+[arr.policy_sync]
+dry_run = true
+source_repo = "TRaSH-Guides"
+auto_apply_drift = false
+
+[arr.requests]
+auto_approve_default = false
+default_weekly_quota = 10
+
+[arr.retention]
+dry_run = true
+default_unwatched_days = 365
+respect_hnr_lock = true
+respect_hardlinks = true
+
+[arr.telemetry]
+retain_days = 365
+
+[arr.notifications]
+dry_run = true
+dedup_window_secs = 60
+
+[arr.invites]
+default_expiry_hours = 72
+
+[arr.live_tv]
+# Enable the module under [modules] with `live_tv = true` to activate Dispatcharr-parity IPTV.
+epg_refresh_secs = 21600
+source_refresh_secs = 43200
+hdhr_enabled = true
+# Optional explicit IPv4 BaseURL override advertised by HDHomeRun (/hdhr/{token}/discover.json):
+# hdhr_base_url = "http://192.168.1.50:8787"
+# Fail-closed default: keep false unless you specifically want unauthenticated RFC1918 LAN HDHR discovery:
+hdhr_allow_lan_unauthenticated = false
+# Opt-in pure-Rust UDP SSDP responder (239.255.255.250:1900):
+hdhr_ssdp_enabled = false
+xc_enabled = true
+# Container-safe 256 MiB RSS proxy/multiplexer ceilings:
+max_active_channels = 4
+max_total_clients = 16
+ring_buffer_chunks = 64
+drain_grace_secs = 5
+logo_cache_max_mb = 32
+default_retention_future_hours = 168
+default_retention_past_hours = 4
+ffmpeg_bin = "ffmpeg"
+hw_accel = "none"
+# Automatically trigger Plex DVR guide reload when an EPG sync finishes:
+plex_dvr_reload_on_epg_sync = false
+
+[arr.feeds]
+root_path = "./monarr-data/media/feeds"
+poll_interval_secs = 3600
+subscription_sync_interval_secs = 21600
+retention_days = 90
+yt_dlp_bin = "yt-dlp"
+ffmpeg_bin = "ffmpeg"
+max_concurrent_downloads = 1
+default_quality = "1080p"
+container_format = "mkv"
+embed_subtitles = true
+subtitle_languages = ["en"]
+embed_thumbnail = true
+embed_chapters = true
+# mark | remove | off
+sponsorblock_mode = "mark"
+sponsorblock_categories = ["sponsor"]
+write_nfo = true
+skip_shorts_default = true
+min_duration_secs_default = 65
+sleep_between_downloads_secs = 5
+# Optional cookies.txt path for age-gated or bot-checked videos:
+# cookies_file = "./monarr-data/youtube-cookies.txt"
+
+[arr.feeds.oauth]
+# Google Cloud OAuth 2.0 credentials (scope: youtube.readonly).
+# Can also be configured via MONARR_YOUTUBE_CLIENT_ID / MONARR_YOUTUBE_CLIENT_SECRET or the Web UI.
+client_id = ""
+client_secret = ""
+# Optional override for Web OAuth callback (otherwise derived from request Host or Device Flow):
+# redirect_uri = "http://localhost:8787/api/v1/youtube/oauth/callback"
+# Keep false so synced YouTube subscriptions are opt-in/selectable per channel:
+default_download_enabled = false
+auto_poll_enabled = true
+
+# ---- Horizon Multi-Source TV & Movie Schedule Radar + Bounded Curator ----
+
+[horizon]
+sync_interval_secs = 3600
+lookahead_days = 14
+tv_countries = ["US", "GB"]
+enrich_library = true
+merge_into_calendar = true
+conflict_threshold_hours = 12
+
+[horizon.sources]
+tvmaze = true
+pogdesign = true
+epguides = true
+dvdsreleasedates = true
+bluray_rss = true
+the_numbers = true
+wikipedia = true
+# Auto-activates when media.tmdb_api_key / TMDB_API_KEY or media.tvdb_api_key / TVDB_API_KEY are set:
+tmdb = true
+tvdb = true
+
+[horizon.curator]
+enabled = false
+# Backends: "disabled" | "agy" | "claude" | "codex" | "ollama" | "cli" | "http"
+backend = "disabled"
+auto_curate_interval_secs = 0
+min_confidence_to_apply = 0.80
+max_conflicts_per_run = 25
+timeout_secs = 45
+# Local CLI presets (Mac/desktop):
+#   backend = "agy"    # runs: agy -p --disable-slash-commands --output-format text [--model <model>]
+#   backend = "claude" # runs: claude -p --output-format text --no-session-persistence [--model <model>]
+#   backend = "codex"  # runs: codex exec [-c model="<model>"] -
+# Locally hosted model preset (works from NAS 256 MB container over LAN too):
+#   backend = "ollama"
+#   http_url = "http://127.0.0.1:11434/api/chat"
+#   model = "qwen2.5:7b"
+
+# ---- Swarm Globe (Zero-IP Privacy + Live & Time-Lapse Geography) ----
+
+[globe]
+enabled = true
+# Optional paths to local MaxMind/DB-IP .mmdb files (or click "Download Free City Atlas" in the UI):
+# geoip_city_mmdb = "./monarr-data/geoip/dbip-city-lite.mmdb"
+# geoip_asn_mmdb = "./monarr-data/geoip/GeoLite2-ASN.mmdb"
+# Optional fuzzy home anchor (never auto-detected via external API unless `auto_detect_wan_home = true`):
+auto_detect_wan_home = false
+# home_lat = 40.71
+# home_lon = -74.01
+home_label = "Local Node"
+tick_ms = 500
+max_peers_per_frame = 400
+history_enabled = true
+history_flush_secs = 60
+history_hourly_retention_days = 30

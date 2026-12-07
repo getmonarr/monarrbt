@@ -1,0 +1,34 @@
+name: Feature Request
+description: Propose a new capability, MCP tool, or integration improvement for monarr-bt.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: Describe the workflow gap or operator pain point you want to solve.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the CLI, config, MCP, or protocol behavior you would like to see.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Mention any workarounds or alternative designs you considered.
+
+  - type: checkboxes
+    id: compliance
+    attributes:
+      label: Private-tracker safety check
+      options:
+        - label: This request does not enable DHT/PEX/LSD/BEP-10/magnets in release builds or weaken BEP-27 / wire-identity immutability.
+          required: true

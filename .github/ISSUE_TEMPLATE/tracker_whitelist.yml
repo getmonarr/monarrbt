@@ -1,0 +1,53 @@
+name: Tracker Whitelist / Compliance Review
+description: Request tracker staff whitelisting evidence, audit clarification, or strict-whitelist status updates.
+title: "[Whitelist]: "
+labels: ["tracker-compliance"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this template for private-tracker staff reviews, client whitelisting packets, or strict-whitelist policy inquiries.
+        Full technical documentation is maintained in [`docs/TRACKER_COMPLIANCE.md`](https://github.com/getmonarr/monarrbt/blob/main/docs/TRACKER_COMPLIANCE.md).
+
+  - type: input
+    id: tracker_name
+    attributes:
+      label: Tracker name / domain (optional for private inquiries)
+      placeholder: "e.g., TrackerName (or omit if requesting generic review)"
+
+  - type: dropdown
+    id: tracker_stack
+    attributes:
+      label: Tracker codebase
+      options:
+        - Gazelle / Ocelot
+        - UNIT3D
+        - Custom / Other
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Release tag & wire identity under review
+      placeholder: "v0.1.0 (User-Agent: Monarr/0.1.0, Peer-ID prefix: -MN0100-)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: requirements
+    attributes:
+      label: Staff review items or questions
+      description: Specify any required evidence (PCAP capture, tracker_oracle log, reproducible build attestation, announce behavior details, or strict-whitelist update request).
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: policy_ack
+    attributes:
+      label: Compliance references
+      options:
+        - label: I reviewed `docs/TRACKER_COMPLIANCE.md` (`bt-public-discovery` compiled out, immutable `Monarr/M.m.p` & `-MN<M><m><pp>-` wire identity).
+          required: true
+        - label: No passkeys or private user credentials are included in this public issue.
+          required: true

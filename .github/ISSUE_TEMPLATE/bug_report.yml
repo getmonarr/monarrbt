@@ -1,0 +1,65 @@
+name: Bug Report
+description: Report a bug, regression, or unexpected daemon/tracker behavior in monarr-bt.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug! **Never include real tracker passkeys, bearer tokens, `.torrent` files, or private tracker announce URLs.**
+        If you discovered a security or tracker-isolation vulnerability, use a [Private Security Advisory](https://github.com/getmonarr/monarrbt/security/advisories/new) instead.
+
+  - type: input
+    id: version
+    attributes:
+      label: monarr-bt version & wire identity
+      description: Output of `monarr-bt --version` (or Docker image tag/digest).
+      placeholder: "monarr-bt 0.1.0 (wire: Monarr/0.1.0, peer_id: -MN0100-)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: deployment
+    attributes:
+      label: Deployment method
+      options:
+        - Docker / GHCR (ghcr.io/getmonarr/monarrbt)
+        - Static musl Linux binary
+        - macOS ARM64 binary
+        - Built from source (Cargo)
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Start daemon with ...
+        2. Run command / MCP tool / qbit endpoint ...
+        3. Observe error ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Redacted config & `monarr-bt doctor` output
+      description: Redact any `auth_token`, `password`, and passkeys before pasting.
+      render: text
+
+  - type: checkboxes
+    id: redaction
+    attributes:
+      label: Privacy & redaction confirmation
+      options:
+        - label: I removed all tracker passkeys, auth tokens, passwords, and private `.torrent` data from this report.
+          required: true

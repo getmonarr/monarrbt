@@ -1,0 +1,680 @@
+use crate::{MonarrError, Result, SecretString};
+use base64::Engine as _;
+use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
+use ring::rand::{SecureRandom, SystemRandom};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use zeroize::Zeroizing;
+
+const AAD_PREFIX: &[u8] = b"monarr-secret-v1:";
+const VAULT_KEY_FILENAME: &str = ".vault.key";
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct KnownSecretSpec {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub description: &'static str,
+    pub setup_hint: &'static str,
+    pub verifies_live: bool,
+}
+
+/// Curated catalog of credentials managed via the encrypted vault and requested safely
+/// without exposing plaintext in chat, logs, or config dumps.
+pub const KNOWN_SECRETS: &[KnownSecretSpec] = &[
+    KnownSecretSpec {
+        key: "btn.api_key",
+        label: "BTN JSON-RPC v1 API Key",
+        description: "Authenticates direct native BTN JSON-RPC v1 search (`150/hr`) and Guardian H&R/snatchlist sync.",
+        setup_hint: "Generate/approve your key for your static IP in BTN User Settings before saving.",
+        verifies_live: true,
+    },
+    KnownSecretSpec {
+        key: "btn.passkey",
+        label: "BTN Tracker Passkey",
+        description: "Private tracker announce/download passkey for BTN (kept strictly isolated from the JSON-RPC API key).",
+        setup_hint: "Found in BTN `.torrent` announce URLs or User Settings; never pasted into chat.",
+        verifies_live: false,
+    },
+    KnownSecretSpec {
+        key: "ptp.api_user",
+        label: "PassThePopcorn ApiUser",
+        description: "Authenticates direct native PassThePopcorn JSON searches alongside `ptp.api_key`.",
+        setup_hint: "Found in PTP Edit Profile -> Security (ApiUser).",
+        verifies_live: false,
+    },
+    KnownSecretSpec {
+        key: "ptp.api_key",
+        label: "PassThePopcorn ApiKey",
+        description: "Authenticates direct native PassThePopcorn JSON searches (Golden Popcorn, Checked, Freeleech).",
+        setup_hint: "Found in PTP Edit Profile -> Security (ApiKey); requires `ptp.api_user` to verify live.",
+        verifies_live: true,
+    },
+    KnownSecretSpec {
+        key: "hdbits.username",
+        label: "HDBits Username",
+        description: "Username paired with `hdbits.passkey` for native HDBits JSON API queries.",
+        setup_hint: "Your HDBits account username.",
+        verifies_live: false,
+    },
+    KnownSecretSpec {
+        key: "hdbits.passkey",
+        label: "HDBits Passkey",
+        description: "Authenticates direct native HDBits `/api/torrents` JSON API searches.",
+        setup_hint: "Found in HDBits Profile / Security; requires `hdbits.username` to verify live.",
+        verifies_live: true,
+    },
+    KnownSecretSpec {
+        key: "bhd.api_key",
+        label: "BeyondHD API Key",
+        description: "Authenticates direct native BeyondHD `/api/torrents/{api_key}` JSON API searches.",
+        setup_hint: "Found in BeyondHD My Security -> API Key.",
+        verifies_live: true,
+    },
+    KnownSecretSpec {
+        key: "bhd.rss_key",
+        label: "BeyondHD RSS Key",
+        description: "Optional RSS download key for BeyondHD direct `.torrent` fetches.",
+        setup_hint: "Found in BeyondHD My Security -> RSS Key.",
+        verifies_live: false,
+    },
+    KnownSecretSpec {
+        key: "filelist.username",
+        label: "FileList Username",
+        description: "Username paired with `filelist.passkey` for native FileList `api.php` searches.",
+        setup_hint: "Your FileList account username.",
+        verifies_live: false,
+    },
+    KnownSecretSpec {
+        key: "filelist.passkey",
+        label: "FileList Passkey",
+        description: "Authenticates direct native FileList `api.php` JSON searches.",
+        setup_hint: "Found in FileList Profile / Passkey; requires `filelist.username` to verify live.",
+        verifies_live: true,
+    },
+    KnownSecretSpec {
+        key: "qbit.password",
+        label: "qBittorrent WebUI Password",
+        description: "Password for the external whitelisted qBittorrent instance.",
+        setup_hint: "Used via `${secret:qbit.password}` or direct vault lookup.",
+        verifies_live: true,
+    },
+    KnownSecretSpec {
+        key: "prowlarr.api_key",
+        label: "Prowlarr API Key",
+        description: "Used to sync and verify Prowlarr indexers.",
+        setup_hint: "Found in Prowlarr -> Settings -> General -> Security.",
+        verifies_live: true,
+    },
+    KnownSecretSpec {
+        key: "plex.token",
+        label: "Plex X-Plex-Token",
+        description: "Authenticates library refresh and availability queries against Plex Media Server.",
+        setup_hint: "Sign in with Plex.tv PIN OAuth or paste your X-Plex-Token.",
+        verifies_live: true,
+    },
+    KnownSecretSpec {
+        key: "media.tmdb_api_key",
+        label: "TMDB v3 API Key",
+        description: "Powers native Movie & TV metadata, release dates, collections, posters, and fanart.",
+        setup_hint: "Create a free personal API Key in your TMDB account settings (Settings -> API).",
+        verifies_live: true,
+    },
+    KnownSecretSpec {
+        key: "media.tvdb_api_key",
+        label: "TheTVDB v4 API Key",
+        description: "Optional TVDB metadata key used by Horizon release verification.",
+        setup_hint: "Create a project API key on thetvdb.com if desired.",
+        verifies_live: false,
+    },
+    KnownSecretSpec {
+        key: "irc.nickserv_password",
+        label: "BTN IRC NickServ Password",
+        description: "Identifies the listen-only `#BTN-Announce` observer nick on IRC.",
+        setup_hint: "Never store IRCKey or CableGuy commands here.",
+        verifies_live: false,
+    },
+    KnownSecretSpec {
+        key: "web.auth_token",
+        label: "Monarr Web & API Bearer Token",
+        description: "Protects non-loopback Web UI, REST API, and compatibility endpoints.",
+        setup_hint: "Required when `bind_addr` is not loopback unless `allow_unauthenticated_non_loopback = true`.",
+        verifies_live: false,
+    },
+    KnownSecretSpec {
+        key: "web.seerr_compat_api_key",
+        label: "Seerr Compat API Key",
+        description: "Optional dedicated X-Api-Key protecting `/seerr/api/v1/*` (falls back to `web.auth_token`).",
+        setup_hint: "Configure in external Seerr/Overseerr clients such as Living Room Gateway.",
+        verifies_live: false,
+    },
+    KnownSecretSpec {
+        key: "mcp.auth_token",
+        label: "Monarr MCP HTTP Bearer Token",
+        description: "Dedicated bearer token required by `/mcp` when set (isolated from `web.auth_token`).",
+        setup_hint: "Recommended when exposing `/mcp` to external MCP clients.",
+        verifies_live: false,
+    },
+    KnownSecretSpec {
+        key: "media.opensubtitles_api_key",
+        label: "OpenSubtitles.com API Key",
+        description: "Authenticates OpenSubtitles REST API v1 searches and subtitle downloads.",
+        setup_hint: "Create a REST API consumer key on opensubtitles.com.",
+        verifies_live: true,
+    },
+    KnownSecretSpec {
+        key: "media.opensubtitles_username",
+        label: "OpenSubtitles.com Username",
+        description: "Optional OpenSubtitles account username paired with `media.opensubtitles_password` for higher daily quota.",
+        setup_hint: "Your OpenSubtitles.com account username.",
+        verifies_live: false,
+    },
+    KnownSecretSpec {
+        key: "media.opensubtitles_password",
+        label: "OpenSubtitles.com Password",
+        description: "OpenSubtitles account password paired with `media.opensubtitles_username`.",
+        setup_hint: "Your OpenSubtitles.com account password.",
+        verifies_live: false,
+    },
+    KnownSecretSpec {
+        key: "media.subdl_api_key",
+        label: "Subdl API Key",
+        description: "Authenticates Subdl subtitle searches and downloads.",
+        setup_hint: "Found in your Subdl account settings.",
+        verifies_live: true,
+    },
+    KnownSecretSpec {
+        key: "media.podnapisi_username",
+        label: "Podnapisi Username",
+        description: "Optional Podnapisi account username.",
+        setup_hint: "Your Podnapisi.net username.",
+        verifies_live: false,
+    },
+    KnownSecretSpec {
+        key: "media.podnapisi_password",
+        label: "Podnapisi Password",
+        description: "Optional Podnapisi account password.",
+        setup_hint: "Your Podnapisi.net password.",
+        verifies_live: false,
+    },
+    KnownSecretSpec {
+        key: "media.addic7ed_username",
+        label: "Addic7ed Username",
+        description: "Optional Addic7ed account username for direct TV subtitle downloads.",
+        setup_hint: "Your Addic7ed account username.",
+        verifies_live: false,
+    },
+    KnownSecretSpec {
+        key: "media.addic7ed_password",
+        label: "Addic7ed Password",
+        description: "Optional Addic7ed account password.",
+        setup_hint: "Your Addic7ed account password.",
+        verifies_live: false,
+    },
+    KnownSecretSpec {
+        key: "policy.github_token",
+        label: "GitHub Token (TRaSH Guides)",
+        description: "Optional GitHub PAT raising rate limits when syncing TRaSH Guides policy trees.",
+        setup_hint: "Fine-grained read-only public_repo token if hitting anonymous GitHub API limits.",
+        verifies_live: false,
+    },
+];
+
+pub fn lookup_known_secret(key: &str) -> Option<&'static KnownSecretSpec> {
+    KNOWN_SECRETS.iter().find(|s| s.key == key)
+}
+
+/// Normalize and validate a vault secret key (`[a-zA-Z0-9._-]`, 1..=96 chars).
+pub fn validate_secret_key(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 96 {
+        return Err(MonarrError::Parse(
+            "secret key must be between 1 and 96 characters".into(),
+        ));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(MonarrError::Parse(format!(
+            "invalid secret key '{trimmed}': allowed characters are [A-Za-z0-9._-]"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Produce a non-reversible masked hint (`"••••<last4>"` if `>=12` chars, else `"••••"`).
+pub fn mask_secret_hint(plaintext: &str) -> String {
+    let trimmed = plaintext.trim();
+    let char_count = trimmed.chars().count();
+    if char_count >= 12 {
+        let tail: String = trimmed
+            .chars()
+            .rev()
+            .take(4)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        format!("••••{tail}")
+    } else {
+        "••••".to_string()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SecretCatalogEntry {
+    pub key: String,
+    pub label: String,
+    pub description: String,
+    pub setup_hint: String,
+    pub configured: bool,
+    pub hint: Option<String>,
+    pub updated_at: Option<String>,
+    pub verifies_live: bool,
+    pub known: bool,
+}
+
+#[derive(Clone)]
+pub struct SecretVault {
+    master_key: Zeroizing<[u8; 32]>,
+    rng: SystemRandom,
+}
+
+impl std::fmt::Debug for SecretVault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretVault([REDACTED_KEY])")
+    }
+}
+
+impl SecretVault {
+    pub fn from_raw_key(raw: [u8; 32]) -> Self {
+        Self {
+            master_key: Zeroizing::new(raw),
+            rng: SystemRandom::new(),
+        }
+    }
+
+    /// Generate an ephemeral in-memory vault key (fallback when persistent storage is unavailable).
+    pub fn ephemeral() -> Self {
+        let rng = SystemRandom::new();
+        let mut raw = Zeroizing::new([0u8; 32]);
+        let _ = rng.fill(raw.as_mut());
+        Self {
+            master_key: raw,
+            rng,
+        }
+    }
+
+    /// Load master 256-bit key from `MONARR_VAULT_KEY_FILE` (read-only secret file),
+    /// `MONARR_VAULT_KEY` (64 hex chars or 32-byte base64), or auto-generate
+    /// `<data_dir>/.vault.key` with restrictive `0o700`/`0o600` permissions.
+    pub fn load_or_init(data_dir: &Path) -> Result<Self> {
+        let key_file_env = std::env::var("MONARR_VAULT_KEY_FILE").ok();
+        let key_env = std::env::var("MONARR_VAULT_KEY").ok();
+        Self::load_or_init_with_overrides(data_dir, key_file_env.as_deref(), key_env.as_deref())
+    }
+
+    /// Deterministic loader used by `load_or_init` and unit tests.
+    pub(crate) fn load_or_init_with_overrides(
+        data_dir: &Path,
+        vault_key_file: Option<&str>,
+        vault_key: Option<&str>,
+    ) -> Result<Self> {
+        if let Some(raw_path) = vault_key_file.map(str::trim).filter(|s| !s.is_empty()) {
+            return Self::load_from_key_file(Path::new(raw_path));
+        }
+        if let Some(trimmed) = vault_key.map(str::trim).filter(|s| !s.is_empty()) {
+            let decoded = decode_master_key_material(trimmed)?;
+            return Ok(Self::from_raw_key(*decoded));
+        }
+        Self::load_or_init_at_path(&data_dir.join(VAULT_KEY_FILENAME))
+    }
+
+    /// Load an existing master key from a read-only secret file without modifying its
+    /// filesystem permissions or creating missing parent directories.
+    pub fn load_from_key_file(key_path: &Path) -> Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = fs::metadata(key_path) {
+                let mode = meta.permissions().mode() & 0o777;
+                if mode & 0o077 != 0 {
+                    tracing::warn!(
+                        path = %key_path.display(),
+                        mode = format_args!("{mode:03o}"),
+                        "vault key file is readable/writable by group or others; restrict permissions to 0400/0600"
+                    );
+                }
+            }
+        }
+        let raw_text = Zeroizing::new(fs::read_to_string(key_path).map_err(|e| {
+            MonarrError::Config(format!(
+                "failed reading vault key file '{}': {e}",
+                key_path.display()
+            ))
+        })?);
+        let decoded = decode_master_key_material(raw_text.trim())?;
+        Ok(Self::from_raw_key(*decoded))
+    }
+
+    pub fn load_or_init_at_path(key_path: &Path) -> Result<Self> {
+        if let Some(parent) = key_path.parent() {
+            fs::create_dir_all(parent)?;
+            set_dir_owner_only(parent);
+        }
+
+        if key_path.exists() {
+            let raw_text = fs::read_to_string(key_path).map_err(|e| {
+                MonarrError::Config(format!(
+                    "failed reading vault master key '{}': {e}",
+                    key_path.display()
+                ))
+            })?;
+            let decoded = decode_master_key_material(raw_text.trim())?;
+            set_file_owner_only(key_path);
+            return Ok(Self::from_raw_key(*decoded));
+        }
+
+        let rng = SystemRandom::new();
+        let mut raw = Zeroizing::new([0u8; 32]);
+        rng.fill(raw.as_mut()).map_err(|_| {
+            MonarrError::Internal("system CSPRNG failure generating vault key".into())
+        })?;
+        let hex_key = Zeroizing::new(hex::encode(raw.as_ref()));
+
+        write_owner_only_file(key_path, hex_key.as_bytes())?;
+        Ok(Self {
+            master_key: raw,
+            rng,
+        })
+    }
+
+    pub fn key_path_for(data_dir: &Path) -> PathBuf {
+        data_dir.join(VAULT_KEY_FILENAME)
+    }
+
+    /// Encrypt `plaintext` with AES-256-GCM binding AAD to `monarr-secret-v1:<key_name>`.
+    pub fn seal(&self, key_name: &str, plaintext: &str) -> Result<(Vec<u8>, [u8; NONCE_LEN])> {
+        let mut aad_bytes = Vec::with_capacity(AAD_PREFIX.len() + key_name.len());
+        aad_bytes.extend_from_slice(AAD_PREFIX);
+        aad_bytes.extend_from_slice(key_name.as_bytes());
+        self.seal_with_aad(&aad_bytes, plaintext)
+    }
+
+    /// Encrypt `plaintext` with AES-256-GCM using an explicit caller-supplied AAD.
+    pub fn seal_with_aad(&self, aad: &[u8], plaintext: &str) -> Result<(Vec<u8>, [u8; NONCE_LEN])> {
+        let mut nonce_bytes = [0u8; NONCE_LEN];
+        self.rng
+            .fill(&mut nonce_bytes)
+            .map_err(|_| MonarrError::Internal("CSPRNG failed generating AES-GCM nonce".into()))?;
+
+        let unbound = UnboundKey::new(&AES_256_GCM, self.master_key.as_ref())
+            .map_err(|_| MonarrError::Internal("invalid AES-256-GCM master key".into()))?;
+        let aead_key = LessSafeKey::new(unbound);
+
+        let mut in_out = plaintext.as_bytes().to_vec();
+        aead_key
+            .seal_in_place_append_tag(
+                Nonce::assume_unique_for_key(nonce_bytes),
+                Aad::from(aad),
+                &mut in_out,
+            )
+            .map_err(|_| MonarrError::Internal("AES-256-GCM seal failed".into()))?;
+
+        Ok((in_out, nonce_bytes))
+    }
+
+    /// Decrypt `ciphertext` (with appended GCM tag) under AES-256-GCM verifying AAD for `key_name`.
+    pub fn open(&self, key_name: &str, ciphertext: &[u8], nonce: &[u8]) -> Result<SecretString> {
+        let mut aad_bytes = Vec::with_capacity(AAD_PREFIX.len() + key_name.len());
+        aad_bytes.extend_from_slice(AAD_PREFIX);
+        aad_bytes.extend_from_slice(key_name.as_bytes());
+        self.open_with_aad(&aad_bytes, ciphertext, nonce)
+            .map_err(|_| {
+                MonarrError::Policy(format!(
+                    "failed decrypting secret '{key_name}': invalid vault key, wrong key name, or tampered ciphertext"
+                ))
+            })
+    }
+
+    /// Decrypt `ciphertext` (with appended GCM tag) under AES-256-GCM verifying an explicit AAD.
+    pub fn open_with_aad(
+        &self,
+        aad: &[u8],
+        ciphertext: &[u8],
+        nonce: &[u8],
+    ) -> Result<SecretString> {
+        if nonce.len() != NONCE_LEN {
+            return Err(MonarrError::Parse(format!(
+                "invalid secret nonce length {} (expected {NONCE_LEN})",
+                nonce.len()
+            )));
+        }
+        let mut nonce_arr = [0u8; NONCE_LEN];
+        nonce_arr.copy_from_slice(nonce);
+
+        let unbound = UnboundKey::new(&AES_256_GCM, self.master_key.as_ref())
+            .map_err(|_| MonarrError::Internal("invalid AES-256-GCM master key".into()))?;
+        let aead_key = LessSafeKey::new(unbound);
+
+        let mut buf = Zeroizing::new(ciphertext.to_vec());
+        let plain_slice = aead_key
+            .open_in_place(
+                Nonce::assume_unique_for_key(nonce_arr),
+                Aad::from(aad),
+                &mut buf,
+            )
+            .map_err(|_| {
+                MonarrError::Policy(
+                    "failed decrypting sealed payload: invalid vault key, wrong AAD, or tampered ciphertext".into(),
+                )
+            })?;
+        let s = std::str::from_utf8(plain_slice).map_err(|_| {
+            MonarrError::Parse("decrypted secret payload is not valid UTF-8".into())
+        })?;
+        Ok(SecretString::new(s.to_string()))
+    }
+
+    /// Deterministically derive a domain-separated 32-byte subkey from the vault master key
+    /// via `HKDF-SHA256` with the supplied `info` label.
+    pub fn derive_subkey(&self, info: &[u8]) -> [u8; 32] {
+        struct Len32;
+        impl ring::hkdf::KeyType for Len32 {
+            fn len(&self) -> usize {
+                32
+            }
+        }
+        let salt = ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, b"");
+        let prk = salt.extract(self.master_key.as_ref());
+        let info_slices = [info];
+        let okm = prk
+            .expand(&info_slices, Len32)
+            .expect("HKDF-SHA256 expand for 32 bytes is infallible");
+        let mut out = [0u8; 32];
+        okm.fill(&mut out)
+            .expect("HKDF-SHA256 fill for 32 bytes is infallible");
+        out
+    }
+}
+
+fn decode_master_key_material(raw: &str) -> Result<Zeroizing<[u8; 32]>> {
+    if raw.len() == 64 && raw.chars().all(|c| c.is_ascii_hexdigit()) {
+        let bytes = Zeroizing::new(
+            hex::decode(raw)
+                .map_err(|e| MonarrError::Config(format!("invalid hex vault key: {e}")))?,
+        );
+        if bytes.len() == 32 {
+            let mut out = Zeroizing::new([0u8; 32]);
+            out.copy_from_slice(&bytes);
+            return Ok(out);
+        }
+    }
+    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(raw) {
+        let z = Zeroizing::new(bytes);
+        if z.len() == 32 {
+            let mut out = Zeroizing::new([0u8; 32]);
+            out.copy_from_slice(&z);
+            return Ok(out);
+        }
+    }
+    Err(MonarrError::Config(
+        "vault master key must be 64 hex chars (32 bytes) or 32-byte base64".into(),
+    ))
+}
+
+fn write_owner_only_file(path: &Path, data: &[u8]) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        Ok(())
+    }
+}
+
+fn set_dir_owner_only(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+fn set_file_owner_only(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn vault_seal_open_aad_tamper_and_permissions_work() {
+        let dir = tempdir().unwrap();
+        let key_path = dir.path().join(".vault.key");
+        let vault = SecretVault::load_or_init_at_path(&key_path).unwrap();
+        assert!(key_path.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let (mut ct, nonce) = vault
+            .seal("btn.api_key", "super_secret_btn_key_9999")
+            .unwrap();
+        assert_ne!(ct, b"super_secret_btn_key_9999");
+
+        let opened = vault.open("btn.api_key", &ct, &nonce).unwrap();
+        assert_eq!(opened.expose_secret(), "super_secret_btn_key_9999");
+
+        // Wrong AAD key name rejects decryption cleanly.
+        assert!(vault.open("other.key", &ct, &nonce).is_err());
+
+        // Bit-flipped ciphertext rejects authentication tag cleanly.
+        ct[0] ^= 0xff;
+        assert!(vault.open("btn.api_key", &ct, &nonce).is_err());
+
+        // Masking preserves only tail on >=12 char secrets.
+        assert_eq!(mask_secret_hint("short"), "••••");
+        assert_eq!(mask_secret_hint("abcdefghijkl"), "••••ijkl");
+        assert!(format!("{vault:?}").contains("REDACTED"));
+    }
+
+    #[test]
+    fn vault_key_file_takes_precedence_and_supports_readonly_mount() {
+        let data_dir = tempdir().unwrap();
+        let secret_dir = tempdir().unwrap();
+        let secret_file = secret_dir.path().join("monarr.vault.key");
+        let hex_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        fs::write(&secret_file, format!("{hex_key}\n")).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&secret_file, fs::Permissions::from_mode(0o400)).unwrap();
+        }
+
+        // Write a different key into data_dir/.vault.key to verify key_file wins.
+        let alt_key = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        fs::write(data_dir.path().join(".vault.key"), alt_key).unwrap();
+
+        let vault_from_file = SecretVault::load_or_init_with_overrides(
+            data_dir.path(),
+            Some(secret_file.to_str().unwrap()),
+            Some(alt_key),
+        )
+        .unwrap();
+
+        let expected = SecretVault::load_from_key_file(&secret_file).unwrap();
+        let (ct, nonce) = expected.seal("test.key", "hello-vault").unwrap();
+        let opened = vault_from_file.open("test.key", &ct, &nonce).unwrap();
+        assert_eq!(opened.expose_secret(), "hello-vault");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&secret_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode, 0o400,
+                "load_from_key_file must preserve 0400 read-only permissions"
+            );
+        }
+    }
+
+    #[test]
+    fn vault_seal_with_aad_and_derive_subkey_are_domain_separated() {
+        let v1 = SecretVault::from_raw_key([0x11; 32]);
+        let v2 = SecretVault::from_raw_key([0x22; 32]);
+
+        let (ct, nonce) = v1
+            .seal_with_aad(
+                b"monarr-livetv-url-v1:stream-1",
+                "https://u:p@iptv.example/1.ts",
+            )
+            .unwrap();
+        let opened = v1
+            .open_with_aad(b"monarr-livetv-url-v1:stream-1", &ct, &nonce)
+            .unwrap();
+        assert_eq!(opened.expose_secret(), "https://u:p@iptv.example/1.ts");
+        assert!(v1
+            .open_with_aad(b"monarr-livetv-url-v1:stream-2", &ct, &nonce)
+            .is_err());
+
+        let p1 = v1.derive_subkey(b"monarr-livetv-pepper-v1");
+        let p1_again = v1.derive_subkey(b"monarr-livetv-pepper-v1");
+        let p1_other = v1.derive_subkey(b"monarr-other-v1");
+        let p2 = v2.derive_subkey(b"monarr-livetv-pepper-v1");
+        assert_eq!(p1, p1_again);
+        assert_ne!(p1, p1_other);
+        assert_ne!(p1, p2);
+    }
+}

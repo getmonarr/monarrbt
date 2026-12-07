@@ -1,0 +1,115 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/monarr-core",
+    "crates/monarr-db",
+    "crates/monarr-storage",
+    "crates/monarr-kernel",
+    "crates/monarr-metainfo",
+    "crates/monarr-bt",
+    "crates/monarr-scoring",
+    "crates/monarr-qbit-compat",
+    "crates/monarr-mcp",
+    "bin/monarr-bt",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+authors = ["Monarr Contributors"]
+repository = "https://github.com/getmonarr/monarrbt"
+homepage = "https://github.com/getmonarr/monarrbt"
+documentation = "https://github.com/getmonarr/monarrbt/tree/main/docs"
+keywords = ["bittorrent", "private-tracker", "mcp", "torrent", "nas"]
+categories = ["network-programming", "command-line-utilities", "asynchronous"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[workspace.dependencies]
+# Internal workspace crates
+monarr-core = { path = "crates/monarr-core" }
+monarr-db = { path = "crates/monarr-db" }
+monarr-storage = { path = "crates/monarr-storage" }
+monarr-kernel = { path = "crates/monarr-kernel" }
+monarr-metainfo = { path = "crates/monarr-metainfo" }
+monarr-bt = { path = "crates/monarr-bt", default-features = false }
+monarr-scoring = { path = "crates/monarr-scoring" }
+monarr-qbit-compat = { path = "crates/monarr-qbit-compat" }
+monarr-mcp = { path = "crates/monarr-mcp" }
+
+# Async runtime & networking
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt", "codec"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "0.26"
+async-trait = "0.1"
+bytes = "1"
+
+# Web & HTTP
+axum = { version = "0.8", features = ["ws", "macros"] }
+tower = "0.5"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "cookies", "stream", "gzip", "multipart"] }
+url = "2"
+percent-encoding = "2"
+
+# Serialization & parsing
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+regex = "1"
+fancy-regex = "0.14"
+
+# Database & storage
+rusqlite = { version = "0.32", features = ["bundled", "chrono", "serde_json"] }
+rustix = { version = "1", features = ["fs"] }
+reflink-copy = "0.1"
+walkdir = "2"
+
+# Crypto, secrets & IDs
+zeroize = { version = "1", features = ["derive"] }
+ring = "0.17"
+sha1 = "0.10"
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+rand = "0.8"
+uuid = { version = ">=1.16, <1.19", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+
+# Observability, errors & CLI
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
+thiserror = "2"
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+
+# Testing
+tempfile = "3"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = "symbols"
+panic = "abort"
+
+[profile.release.package.monarr-bt]
+opt-level = 3
+
+[profile.release.package.sha1]
+opt-level = 3
+
+[profile.release.package.sha2]
+opt-level = 3
+
+[profile.release.package.ring]
+opt-level = 3
+
+[profile.release.package.flate2]
+opt-level = 3

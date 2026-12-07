@@ -1,0 +1,52 @@
+# Build outputs & caches
+/target/
+target/
+target-wasm/
+crates/*/target/
+**/*.rs.bk
+
+# OS, editor & IDE metadata
+.DS_Store
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+
+# Environment & agent scratch state
+.env
+.env.*
+!.env.example
+.agents/
+.claude/
+.turbocalm_vault/
+
+# Python caches
+__pycache__/
+*.py[cod]
+.venv/
+
+# Temporary, log, packet-capture & soak artifacts
+tmp/
+*.log
+*.pcap
+*.jsonl
+soak-run/
+.lab_state/
+.soak_state/
+
+# Local runtime state, databases, vault keys & operator configs (secrets)
+monarr-data/
+monarr-bt-data/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.vault.key
+.vault.key
+monarr*.toml
+!monarr.example.toml
+!deploy/monarr-bt.example.toml
+
+# Private compliance/tracker research never committed
+docs/private-trackers/
