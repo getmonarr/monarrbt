@@ -596,19 +596,19 @@ jobs:
           subject-path: dist/*.tar.gz
 
       - name: Attest CycloneDX SBOM (x86_64-unknown-linux-musl)
-        uses: actions/attest-sbom@bd218ad0dbcb3e146bd073d1d9c6d78e08aa8a0b # v2.4.0
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
         with:
           subject-path: dist/monarr-bt-v${{ needs.pre-flight-verify.outputs.version }}-x86_64-unknown-linux-musl.tar.gz
           sbom-path: dist/monarr-bt-v${{ needs.pre-flight-verify.outputs.version }}-x86_64-unknown-linux-musl.cdx.json
 
       - name: Attest CycloneDX SBOM (aarch64-unknown-linux-musl)
-        uses: actions/attest-sbom@bd218ad0dbcb3e146bd073d1d9c6d78e08aa8a0b # v2.4.0
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
         with:
           subject-path: dist/monarr-bt-v${{ needs.pre-flight-verify.outputs.version }}-aarch64-unknown-linux-musl.tar.gz
           sbom-path: dist/monarr-bt-v${{ needs.pre-flight-verify.outputs.version }}-aarch64-unknown-linux-musl.cdx.json
 
       - name: Attest CycloneDX SBOM (aarch64-apple-darwin)
-        uses: actions/attest-sbom@bd218ad0dbcb3e146bd073d1d9c6d78e08aa8a0b # v2.4.0
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
         with:
           subject-path: dist/monarr-bt-v${{ needs.pre-flight-verify.outputs.version }}-aarch64-apple-darwin.tar.gz
           sbom-path: dist/monarr-bt-v${{ needs.pre-flight-verify.outputs.version }}-aarch64-apple-darwin.cdx.json
