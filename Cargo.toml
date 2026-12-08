@@ -10,6 +10,7 @@ members = [
     "crates/monarr-scoring",
     "crates/monarr-qbit-compat",
     "crates/monarr-mcp",
+    "crates/monarr-capmail",
     "bin/monarr-bt",
 ]
 
@@ -42,6 +43,7 @@ monarr-bt = { path = "crates/monarr-bt", default-features = false }
 monarr-scoring = { path = "crates/monarr-scoring" }
 monarr-qbit-compat = { path = "crates/monarr-qbit-compat" }
 monarr-mcp = { path = "crates/monarr-mcp" }
+monarr-capmail = { path = "crates/monarr-capmail" }
 
 # Async runtime & networking
 tokio = { version = "1", features = ["full"] }
@@ -75,6 +77,7 @@ walkdir = "2"
 # Crypto, secrets & IDs
 zeroize = { version = "1", features = ["derive"] }
 ring = "0.17"
+blake3 = { version = "1", default-features = false, features = ["pure"] }
 sha1 = "0.10"
 sha2 = "0.10"
 hex = "0.4"

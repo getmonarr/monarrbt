@@ -1045,7 +1045,7 @@ impl PiecePicker {
                 if offset + 8 <= n_pieces
                     && (idx & 7) == 0
                     && idx + 8 <= n_pieces
-                    && self.have.is_byte_full(idx / 8)
+                    && (peer_bf.byte_at(idx / 8) & !self.have.byte_at(idx / 8)) == 0
                 {
                     scan_iters_accum += 1;
                     offset += 8;
@@ -1584,7 +1584,10 @@ impl PiecePicker {
         }
     }
 
-    pub fn commit_verified_piece(&mut self, index: u32) {
+    pub fn commit_verified_piece(&mut self, index: u32) -> bool {
+        if (index as usize) >= self.piece_count {
+            return false;
+        }
         let was_in_flight = self.in_flight.remove(&index).is_some();
         self.parole_pieces.remove(&index);
         if !self.have.has(index) {
@@ -1606,6 +1609,34 @@ impl PiecePicker {
                 }
             }
             self.have.set(index);
+            return true;
+        }
+        false
+    }
+
+    /// Clear verified state for pieces that are missing or un-materialized on disk
+    /// (for example when re-enabling previously skipped files), updating wanted accounting.
+    pub fn invalidate_pieces(&mut self, pieces: &[u32]) {
+        if pieces.is_empty() {
+            return;
+        }
+        self.ensure_expanded();
+        let mut changed = false;
+        for &index in pieces {
+            if (index as usize) >= self.piece_count {
+                continue;
+            }
+            if self.have.has(index) {
+                self.have.clear(index);
+                changed = true;
+            }
+            if let Some(piece) = self.in_flight.remove(&index) {
+                self.release_piece_buf(piece.data);
+            }
+            self.parole_pieces.remove(&index);
+        }
+        if changed {
+            self.recompute_wanted_accounting();
         }
     }
 
@@ -2773,5 +2804,51 @@ mod tests {
         picker.ensure_expanded();
         assert!(!picker.is_compacted());
         assert_eq!(picker.piece_availability().len(), piece_count);
+    }
+
+    #[test]
+    fn commit_verified_piece_is_idempotent_and_invalidate_pieces_clears_have() {
+        let map = dummy_map(3, 16_384, 49_152);
+        let mut picker = PiecePicker::new(Bitfield::new(3), &map);
+        assert!(picker.commit_verified_piece(0));
+        assert!(!picker.commit_verified_piece(0));
+        assert!(!picker.commit_verified_piece(99));
+        assert_eq!(picker.verified_bytes(), 16_384);
+        assert_eq!(picker.wanted_remaining_pieces(), 2);
+
+        picker.invalidate_pieces(&[0, 99]);
+        assert!(!picker.have().has(0));
+        assert_eq!(picker.verified_bytes(), 0);
+        assert_eq!(picker.wanted_remaining_pieces(), 3);
+        assert!(!picker.is_wanted_complete());
+        assert!(picker.commit_verified_piece(0));
+    }
+
+    #[test]
+    fn sparse_peer_bitfield_skips_empty_bytes_preserving_rarest_first() {
+        let n = 256usize;
+        let map = dummy_map(n, 16_384, n as u64 * 16_384);
+        let tel = Arc::new(crate::telemetry::BtTelemetryCounters::default());
+        let mut picker = PiecePicker::new(Bitfield::new(n), &map);
+        picker.set_runtime_hooks(
+            Arc::new(BtTuningDials::default()),
+            Arc::clone(&tel),
+            Arc::new(PieceBufferPool::default()),
+        );
+        let full = Bitfield::full(n);
+        picker.on_peer_bitfield(&full);
+        let mut sparse = Bitfield::new(n);
+        sparse.set(240);
+        picker.on_peer_bitfield(&sparse);
+
+        let before = tel.picker_scan_iters_total.load(Ordering::Relaxed);
+        let reqs = picker.next_requests(42, &sparse, 1, Instant::now());
+        let delta = tel.picker_scan_iters_total.load(Ordering::Relaxed) - before;
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].index, 240);
+        assert!(
+            delta < 64,
+            "expected byte-skip across 31 empty peer bytes, got {delta} scan iters"
+        );
     }
 }

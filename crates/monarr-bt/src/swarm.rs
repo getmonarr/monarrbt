@@ -21,9 +21,7 @@ use crate::pex::{
 #[cfg(feature = "bt-public-discovery")]
 use crate::piece_picker::compute_piece_priorities;
 use crate::piece_picker::{BlockOutcome, PiecePicker};
-use crate::policy::{
-    check_public_discovery_quarantine, check_strict_whitelist_interlock, SwarmPolicy,
-};
+use crate::policy::{check_public_discovery_quarantine, SwarmPolicy};
 pub use crate::rate::{BandwidthLimiter, DialRateLimiter, RateMeter};
 #[cfg(feature = "bt-public-discovery")]
 use crate::resume::save_torrent_bytes;
@@ -35,7 +33,7 @@ use crate::storage_io::{
 };
 use crate::telemetry::BtTelemetryCounters;
 use crate::tracker::{
-    announce_outcome_with_guard, redact_error_urls, shuffle_bep12_tiers, tracker_identity,
+    announce_outcome_with_policy, redact_error_urls, shuffle_bep12_tiers, tracker_identity,
     AnnounceEvent, AnnounceOutcome, AnnounceParams, ParkedStop, PreparedAnnounce,
     TrackerHostHealth, TrackerRetryDirective, TrackerSession, PARKED_STOP_MAX_ATTEMPTS,
     SWITCH_MIN_FAILED_ROUNDS,
@@ -1136,6 +1134,7 @@ impl Drop for GlobalPeerGuard {
 #[derive(Clone)]
 pub struct SwarmCoordinator {
     pub cfg: BtNativeConfig,
+    runtime_blocked_trackers: Arc<std::sync::RwLock<Vec<String>>>,
     pub peer_id: [u8; 20],
     pub http: Client,
     pub disk: DiskIoEngine,
@@ -1216,8 +1215,11 @@ impl SwarmCoordinator {
         let half_open_sem = (cfg.max_half_open_connections > 0)
             .then(|| Arc::new(tokio::sync::Semaphore::new(cfg.max_half_open_connections)));
         let partfile = Arc::new(PartfileStore::new(cfg.resume_dir.clone()));
+        let runtime_blocked_trackers =
+            Arc::new(std::sync::RwLock::new(cfg.blocked_trackers.clone()));
         Self {
             cfg,
+            runtime_blocked_trackers,
             peer_id,
             http,
             disk,
@@ -1263,6 +1265,20 @@ impl SwarmCoordinator {
             schedulers_cancel: Arc::new(Mutex::new(None)),
             scheduled_entries: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub fn update_runtime_blocked_trackers(&self, blocked_trackers: Vec<String>) {
+        if let Ok(mut g) = self.runtime_blocked_trackers.write() {
+            *g = blocked_trackers;
+        }
+    }
+
+    pub(crate) fn policy_cfg(&self) -> BtNativeConfig {
+        let mut cfg = self.cfg.clone();
+        if let Ok(g) = self.runtime_blocked_trackers.read() {
+            cfg.blocked_trackers = g.clone();
+        }
+        cfg
     }
 
     /// Return the active run's cancellation token.
@@ -1570,6 +1586,15 @@ impl SwarmCoordinator {
             return false;
         }
         let _ = self.start_lsd();
+        if !self.cfg.enable_dht_public {
+            if let Ok(mut guard) = self.dht_cancel.lock() {
+                if let Some(tok) = guard.take() {
+                    tok.cancel();
+                }
+            }
+            self.dht_socket_running.store(false, Ordering::SeqCst);
+            return false;
+        }
         #[cfg(feature = "bt-public-discovery")]
         {
             let Ok(mut guard) = self.dht_cancel.lock() else {
@@ -1615,6 +1640,9 @@ impl SwarmCoordinator {
     }
 
     pub fn effective_listen_port(&self) -> u16 {
+        if crate::net_guard::non_empty_opt(self.cfg.proxy_url.as_deref()).is_some() {
+            return 0;
+        }
         let bound = self.bound_port.load(Ordering::Relaxed);
         if bound > 0 {
             return bound;
@@ -1676,6 +1704,13 @@ impl SwarmCoordinator {
     }
 
     pub async fn start_listener(&self, cancel: CancellationToken) -> Result<SocketAddr> {
+        if crate::net_guard::non_empty_opt(self.cfg.proxy_url.as_deref()).is_some() {
+            self.bound_port.store(0, Ordering::SeqCst);
+            self.listener_running.store(false, Ordering::SeqCst);
+            return Err(MonarrError::Policy(
+                "inbound clearnet listener blocked while proxy_url kill-switch is active".into(),
+            ));
+        }
         let listener = match crate::net_guard::bind_tcp_listener(
             &self.cfg.listen_addr,
             self.cfg.bind_interface.as_deref(),
@@ -1779,6 +1814,9 @@ impl SwarmCoordinator {
     }
 
     async fn handle_inbound_raw(&self, mut raw_stream: RawPeerStream, addr: SocketAddr) {
+        if crate::net_guard::non_empty_opt(self.cfg.proxy_url.as_deref()).is_some() {
+            return;
+        }
         if self.cfg.ssrf_mitigation && crate::net_guard::is_blocked_public_ip(addr.ip()) {
             self.telemetry.ssrf_blocks.fetch_add(1, Ordering::Relaxed);
             return;
@@ -2093,8 +2131,8 @@ impl SwarmCoordinator {
         }
 
         let meta = entry.metainfo_arc();
-        if let Err(e) = check_strict_whitelist_interlock(&meta, &self.cfg.approved_private_trackers)
-        {
+        let policy_cfg = self.policy_cfg();
+        if let Err(e) = crate::policy::check_tracker_policy(&meta, &policy_cfg) {
             self.telemetry
                 .strict_whitelist_blocks
                 .fetch_add(1, Ordering::Relaxed);
@@ -2112,13 +2150,20 @@ impl SwarmCoordinator {
         if urls.is_empty() {
             return None;
         }
-        let left = meta
-            .total_size
-            .saturating_sub(entry.downloaded_bytes.load(Ordering::Relaxed));
+        let is_fetching_meta = entry.current_state() == TransferState::FetchingMetadata
+            || entry.is_fetching_metadata()
+            || (meta.files.is_empty() && entry.total_piece_count() == 0);
+        let left = if is_fetching_meta {
+            16_384
+        } else {
+            meta.total_size
+                .saturating_sub(entry.downloaded_bytes.load(Ordering::Relaxed))
+        };
         if event == AnnounceEvent::Completed && left > 0 {
             return None;
         }
-        let is_seeding = entry.current_state() == TransferState::Seeding || left == 0;
+        let is_seeding =
+            !is_fetching_meta && (entry.current_state() == TransferState::Seeding || left == 0);
 
         let (prepared, start_tier, prev_active_url, prev_started, prev_failed_rounds, live_urls) = {
             let Ok(tr) = entry.tracker.lock() else {
@@ -2212,6 +2257,20 @@ impl SwarmCoordinator {
                 // only, anything else may walk the tiers.
                 None if policy.is_private && prepared.event == AnnounceEvent::Stopped => {
                     rotate_from_tier(&live_urls).into_iter().take(1).collect()
+                }
+                None if !policy.is_private && prepared.event == AnnounceEvent::Stopped => {
+                    if let Some(act) = prev_active_url.as_deref() {
+                        if let Some((idx, u)) = live_urls.iter().find(|(_, u)| u == act) {
+                            vec![(*idx, u.clone())]
+                        } else {
+                            if let Ok(mut tr) = entry.tracker.lock() {
+                                tr.abandon_session();
+                            }
+                            return None;
+                        }
+                    } else {
+                        rotate_from_tier(&live_urls).into_iter().take(1).collect()
+                    }
                 }
                 None => rotate_from_tier(&live_urls),
             };
@@ -2346,14 +2405,26 @@ impl SwarmCoordinator {
                 listen_addr: self.cfg.listen_addr.clone(),
                 announce_ipv4: self.cfg.announce_ipv4,
                 announce_ipv6: self.cfg.announce_ipv6,
-                approved_private_trackers: self.cfg.approved_private_trackers.clone(),
+                approved_private_trackers: policy_cfg.approved_private_trackers.clone(),
+            };
+            // Mark `pending_stopped` BEFORE sending `Started` on the wire so canceling an
+            // in-flight `Started` still permits `stop_swarm` / shutdown to emit `stopped`.
+            let prev_pending_stopped = if cur_prepared.event == AnnounceEvent::Started {
+                entry.tracker.lock().ok().map(|mut tr| {
+                    let prev = tr.pending_stopped;
+                    tr.pending_stopped = true;
+                    prev
+                })
+            } else {
+                None
             };
             let ann_res = if let Some(tok) = cancel_tok {
                 tokio::select! {
                     _ = tok.cancelled() => return None,
-                    r = announce_outcome_with_guard(
+                    r = announce_outcome_with_policy(
                         &self.http,
                         &params,
+                        &policy_cfg,
                         timeout,
                         self.cfg.ssrf_mitigation,
                         self.cfg.bind_interface.as_deref(),
@@ -2362,9 +2433,10 @@ impl SwarmCoordinator {
                     ) => r,
                 }
             } else {
-                announce_outcome_with_guard(
+                announce_outcome_with_policy(
                     &self.http,
                     &params,
+                    &policy_cfg,
                     timeout,
                     self.cfg.ssrf_mitigation,
                     self.cfg.bind_interface.as_deref(),
@@ -2449,6 +2521,11 @@ impl SwarmCoordinator {
                     return Some(msg);
                 }
                 Ok(AnnounceOutcome::Failure(fail)) => {
+                    if let Some(prev) = prev_pending_stopped {
+                        if let Ok(mut tr) = entry.tracker.lock() {
+                            tr.pending_stopped = prev;
+                        }
+                    }
                     last_err = Some(redact_error_urls(&fail.reason));
                     last_directive = fail.retry;
                     // "Not registered" is what a tracker outage looks like from the outside, so
@@ -2494,6 +2571,11 @@ impl SwarmCoordinator {
                     }
                 }
                 Err(e) => {
+                    if let Some(prev) = prev_pending_stopped {
+                        if let Ok(mut tr) = entry.tracker.lock() {
+                            tr.pending_stopped = prev;
+                        }
+                    }
                     if is_vpn_kill_switch_error(&e) {
                         self.telemetry
                             .vpn_kill_switch_blocks
@@ -2586,6 +2668,7 @@ impl SwarmCoordinator {
         timeout: Duration,
     ) -> crate::tracker::ParkedStopOutcome {
         owed.attempts = owed.attempts.saturating_add(1);
+        let policy_cfg = self.policy_cfg();
         let params = AnnounceParams {
             announce_url: owed.announce_url.clone(),
             info_hash: meta.info_hash_v1,
@@ -2605,11 +2688,19 @@ impl SwarmCoordinator {
             listen_addr: self.cfg.listen_addr.clone(),
             announce_ipv4: self.cfg.announce_ipv4,
             announce_ipv6: self.cfg.announce_ipv6,
-            approved_private_trackers: self.cfg.approved_private_trackers.clone(),
+            approved_private_trackers: policy_cfg.approved_private_trackers.clone(),
         };
-        match announce_outcome_with_guard(
+        if let Err(e) = crate::policy::check_tracker_url_policy(&owed.announce_url, &policy_cfg) {
+            warn!(url = %crate::tracker::redact_error_urls(&owed.announce_url), error = %e, "abandoning parked stop blocked by tracker policy");
+            self.telemetry
+                .parked_stops_abandoned
+                .fetch_add(1, Ordering::Relaxed);
+            return crate::tracker::ParkedStopOutcome::PermanentReject;
+        }
+        match announce_outcome_with_policy(
             &self.http,
             &params,
+            &policy_cfg,
             timeout,
             self.cfg.ssrf_mitigation,
             self.cfg.bind_interface.as_deref(),
@@ -3149,7 +3240,10 @@ impl SwarmCoordinator {
             });
         }
 
-        if initial_announce_delay.is_zero() {
+        let already_started = entry.tracker.lock().is_ok_and(|tr| tr.session_started);
+        if already_started {
+            self.schedule_next_announce_for(&entry, &hash);
+        } else if initial_announce_delay.is_zero() {
             let (init_tx, init_rx) = tokio::sync::oneshot::channel::<()>();
             let ann_coord = self.clone();
             let ann_entry = Arc::clone(&entry);
@@ -5998,8 +6092,8 @@ impl SwarmCoordinator {
         };
 
         let strict_now = self.strict_private_mode.load(Ordering::Relaxed);
-        let whitelist_err =
-            check_strict_whitelist_interlock(&new_meta, &self.cfg.approved_private_trackers).err();
+        let policy_cfg = self.policy_cfg();
+        let whitelist_err = crate::policy::check_tracker_policy(&new_meta, &policy_cfg).err();
         let quarantine_err = check_public_discovery_quarantine(&new_meta).err();
         if whitelist_err.is_some() || quarantine_err.is_some() || new_meta.is_private {
             if let Ok(mut mf_g) = entry.metadata_fetch.lock() {
@@ -6127,6 +6221,76 @@ impl SwarmCoordinator {
             *mf_g = None;
         }
         let start_paused = entry.start_paused_after_metadata.load(Ordering::Relaxed);
+        let mut low_disk_space_pause_msg: Option<String> = None;
+        if !start_paused {
+            let min_free_gib = self.cfg.min_free_disk_gib;
+            if min_free_gib.is_finite() && min_free_gib > 0.0 && new_meta.total_size > 0 {
+                let reserve_f64 = min_free_gib * 1024.0 * 1024.0 * 1024.0;
+                let reserve_bytes = if reserve_f64 >= u64::MAX as f64 {
+                    u64::MAX
+                } else {
+                    reserve_f64 as u64
+                };
+                let file_paths_for_space =
+                    new_meta.resolved_file_paths_with_layout(&save_path, layout);
+                let total_size = new_meta.total_size;
+                let save_path_c = save_path.clone();
+                if let Ok(Ok(Some(msg))) =
+                    tokio::task::spawn_blocking(move || -> Result<Option<String>> {
+                        let existing_bytes: u64 = file_paths_for_space
+                            .iter()
+                            .filter_map(|(p, _)| std::fs::metadata(p).ok().map(|m| m.len()))
+                            .sum();
+                        let remaining_needed = total_size.saturating_sub(existing_bytes);
+                        let avail = crate::storage_io::available_disk_bytes(&save_path_c)?;
+                        let required = remaining_needed.saturating_add(reserve_bytes);
+                        if avail < required {
+                            Ok(Some(format!(
+                                "paused: low free disk space ({} MiB available < {} MiB required: {} MiB torrent + {} MiB reserve)",
+                                avail / (1024 * 1024),
+                                required / (1024 * 1024),
+                                remaining_needed / (1024 * 1024),
+                                reserve_bytes / (1024 * 1024),
+                            )))
+                        } else {
+                            Ok(None)
+                        }
+                    })
+                    .await
+                {
+                    low_disk_space_pause_msg = Some(msg);
+                }
+            }
+        }
+        if let Some(msg) = low_disk_space_pause_msg {
+            if let Ok(mut st) = entry.state.lock() {
+                *st = TransferState::Paused;
+                entry.sync_state_atomic(TransferState::Paused);
+            }
+            if let Ok(mut ts) = entry.tracker_status.lock() {
+                *ts = Some(msg.clone());
+            }
+            self.telemetry.record_security_event(
+                "low_disk_space_auto_pause",
+                "warn",
+                None,
+                Some(&new_meta.info_hash_v1_hex),
+                msg,
+            );
+            entry.mark_dirty();
+            let snapshot = entry.to_compact_state();
+            let resume_dir = self.cfg.resume_dir.clone();
+            if matches!(
+                tokio::task::spawn_blocking(move || save_compact_state(&resume_dir, &snapshot))
+                    .await,
+                Ok(Ok(()))
+            ) {
+                let _ = entry.take_dirty();
+            }
+            entry.metadata_ready_notify.notify_waiters();
+            self.stop_swarm_detached(entry, true);
+            return;
+        }
         if !start_paused {
             let _ = self
                 .disk
@@ -6153,9 +6317,17 @@ impl SwarmCoordinator {
             let _ = entry.take_dirty();
         }
         entry.metadata_ready_notify.notify_waiters();
-        let _ = self
-            .announce_event(entry, AnnounceEvent::Started, true)
-            .await;
+        if start_paused {
+            self.stop_swarm_detached(entry, true);
+        } else {
+            entry.notify_dial();
+            let already_started = entry.tracker.lock().is_ok_and(|tr| tr.session_started);
+            if !already_started {
+                let _ = self
+                    .announce_event(entry, AnnounceEvent::Started, true)
+                    .await;
+            }
+        }
     }
 
     pub(crate) async fn finish_piece_write(
@@ -6180,31 +6352,33 @@ impl SwarmCoordinator {
                     }
                     return;
                 }
-                let now_complete = {
+                let (newly_committed, now_complete) = {
                     let Ok(mut pk) = entry.picker.lock() else {
                         return;
                     };
-                    pk.commit_verified_piece(p_idx);
+                    let newly_committed = pk.commit_verified_piece(p_idx);
                     let verified_bytes = pk.verified_bytes();
                     entry
                         .downloaded_bytes
                         .store(verified_bytes, Ordering::Release);
-                    pk.is_wanted_complete()
+                    (newly_committed, pk.is_wanted_complete())
                 };
                 entry.touch_activity();
                 if let Ok(mut df) = entry.disk_fault.lock() {
                     df.consecutive = 0;
                     df.recurrences = 0;
                 }
-                if let Ok(mut tr) = entry.tracker.lock() {
-                    tr.record_downloaded(piece_bytes);
+                if newly_committed {
+                    if let Ok(mut tr) = entry.tracker.lock() {
+                        tr.record_downloaded(piece_bytes);
+                    }
+                    self.telemetry
+                        .total_verified_downloaded_bytes
+                        .fetch_add(piece_bytes, Ordering::Relaxed);
+                    self.telemetry
+                        .total_pieces_verified
+                        .fetch_add(1, Ordering::Relaxed);
                 }
-                self.telemetry
-                    .total_verified_downloaded_bytes
-                    .fetch_add(piece_bytes, Ordering::Relaxed);
-                self.telemetry
-                    .total_pieces_verified
-                    .fetch_add(1, Ordering::Relaxed);
                 // If this piece was under parole verification, exonerate the passing suspect so
                 // future parole selections prioritize the remaining suspects.
                 if let Ok(mut parole) = entry.parole.lock() {
@@ -6221,13 +6395,17 @@ impl SwarmCoordinator {
                         }
                     }
                 }
-                entry.mark_dirty();
-                entry.broadcast_have(p_idx);
-                self.check_and_emit_not_interested(entry, None);
+                if newly_committed {
+                    entry.mark_dirty();
+                    entry.broadcast_have(p_idx);
+                    self.check_and_emit_not_interested(entry, None);
+                }
 
-                if now_complete {
+                if now_complete
+                    && (newly_committed || entry.current_state() == TransferState::Downloading)
+                {
                     self.on_download_completed(entry, write_epoch).await;
-                } else {
+                } else if newly_committed {
                     entry.piece_slot_notify.notify_waiters();
                     let now = Instant::now();
                     let should_save = entry
@@ -9853,5 +10031,1029 @@ mod tests {
 
         coord.begin_shutdown();
         assert_eq!(coord.active_downloading_swarms.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn proxy_url_blocks_listener_inbound_and_returns_port_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = BtNativeConfig {
+            resume_dir: dir.path().join("resume"),
+            download_dir: dir.path().join("dl"),
+            listen_addr: "127.0.0.1:6881".into(),
+            proxy_url: Some("socks5h://127.0.0.1:1080".into()),
+            enable_utp: false,
+            enable_port_mapping: false,
+            ssrf_mitigation: false,
+            ..Default::default()
+        };
+        let coord = SwarmCoordinator::new(
+            cfg,
+            *b"-MN0006-000000000101",
+            Client::builder().no_proxy().build().unwrap(),
+            DiskIoEngine::new(64 * 1024),
+            EventBus::default(),
+            Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            Arc::new(BtTelemetryCounters::default()),
+            Arc::new(BtTuningDials::default()),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert_eq!(coord.effective_listen_port(), 0);
+        let err = coord
+            .start_listener(CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MonarrError::Policy(_)));
+        assert_eq!(coord.bound_port.load(Ordering::SeqCst), 0);
+        assert!(!coord.listener_running.load(Ordering::SeqCst));
+
+        // Guard inbound handler: even if passed an accepted stream, it drops immediately.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (cli, srv) = tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+        let _cli = cli.unwrap();
+        let (srv_stream, peer_addr) = srv.unwrap();
+        coord
+            .handle_inbound_raw(RawPeerStream::Tcp(srv_stream), peer_addr)
+            .await;
+        assert_eq!(
+            coord
+                .telemetry
+                .inbound_connections_accepted
+                .load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(
+            coord.telemetry.handshake_failures.load(Ordering::Relaxed),
+            0
+        );
+    }
+
+    #[test]
+    fn start_dht_returns_false_when_enable_dht_public_is_false() {
+        let cfg = BtNativeConfig {
+            private_tracker_mode: PrivateTrackerMode::PublicAllowed,
+            enable_dht_public: false,
+            enable_lsd_public: false,
+            ..Default::default()
+        };
+        let coord = SwarmCoordinator::new(
+            cfg,
+            *b"-MN0006-000000000102",
+            Client::builder().no_proxy().build().unwrap(),
+            DiskIoEngine::new(64 * 1024),
+            EventBus::default(),
+            Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            Arc::new(BtTelemetryCounters::default()),
+            Arc::new(BtTuningDials::default()),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert!(!coord.start_dht());
+        assert!(!coord.is_dht_running());
+    }
+
+    #[tokio::test]
+    async fn start_swarm_skips_duplicate_started_when_already_started() {
+        use axum::{extract::RawQuery, routing::get, Router};
+
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_srv = Arc::clone(&seen);
+        let app = Router::new().route(
+            "/announce",
+            get(move |RawQuery(q): RawQuery| {
+                let seen_srv = Arc::clone(&seen_srv);
+                async move {
+                    seen_srv.lock().unwrap().push(q.unwrap_or_default());
+                    b"d8:intervali1800e5:peers0:e".to_vec()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut info = std::collections::BTreeMap::new();
+        info.insert(
+            b"length".to_vec(),
+            crate::bencode::BencodeValue::Int(16_384),
+        );
+        info.insert(
+            b"name".to_vec(),
+            crate::bencode::BencodeValue::Bytes(b"nodup.bin".to_vec()),
+        );
+        info.insert(
+            b"piece length".to_vec(),
+            crate::bencode::BencodeValue::Int(16_384),
+        );
+        info.insert(
+            b"pieces".to_vec(),
+            crate::bencode::BencodeValue::Bytes(vec![0xAA; 20]),
+        );
+        let mut root = std::collections::BTreeMap::new();
+        root.insert(
+            b"announce".to_vec(),
+            crate::bencode::BencodeValue::Bytes(format!("http://{addr}/announce").into_bytes()),
+        );
+        root.insert(b"info".to_vec(), crate::bencode::BencodeValue::Dict(info));
+        let meta = TorrentMetainfo::from_bytes(&crate::bencode::BencodeValue::Dict(root).encode())
+            .unwrap();
+
+        let cfg = BtNativeConfig {
+            resume_dir: dir.path().join("resume"),
+            download_dir: dir.path().join("dl"),
+            ssrf_mitigation: false,
+            private_tracker_mode: PrivateTrackerMode::PublicAllowed,
+            ..Default::default()
+        };
+        let policy = SwarmPolicy::derive_with_strict(&meta, &cfg, false);
+        let hash = meta.info_hash_v1_hex.clone();
+        let entry = Arc::new(TorrentRuntimeEntry::new(
+            meta,
+            policy,
+            dir.path().join("dl"),
+            None,
+            vec![],
+            TransferState::Downloading,
+            Bitfield::new(1),
+            0,
+            0,
+            0,
+            None,
+            Utc::now(),
+            None,
+            0,
+            0,
+            false,
+        ));
+        {
+            let mut tr = entry.tracker.lock().unwrap();
+            tr.session_started = true;
+            tr.next_announce_at = Some(Instant::now() + Duration::from_secs(600));
+        }
+        let entries = Arc::new(tokio::sync::RwLock::new(HashMap::new()));
+        entries
+            .write()
+            .await
+            .insert(hash.clone(), Arc::clone(&entry));
+        let coord = SwarmCoordinator::new(
+            cfg,
+            *b"-MN0006-000000000103",
+            Client::builder().no_proxy().build().unwrap(),
+            DiskIoEngine::new(64 * 1024),
+            EventBus::default(),
+            entries,
+            Arc::new(BtTelemetryCounters::default()),
+            Arc::new(BtTuningDials::default()),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        coord.start_swarm(Arc::clone(&entry)).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "start_swarm must NOT emit duplicate started when session_started=true"
+        );
+        coord.begin_shutdown();
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn inflight_started_cancel_allows_stopped_and_failure_restores_pending_stopped() {
+        use axum::{extract::RawQuery, http::StatusCode, routing::get, Router};
+
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let started_hit = Arc::new(Notify::new());
+        let gate = Arc::new(Notify::new());
+        let fail_mode = Arc::new(AtomicBool::new(false));
+        let events_srv = Arc::clone(&events);
+        let started_srv = Arc::clone(&started_hit);
+        let gate_srv = Arc::clone(&gate);
+        let fail_srv = Arc::clone(&fail_mode);
+
+        let app = Router::new().route(
+            "/announce",
+            get(move |RawQuery(q): RawQuery| {
+                let events_srv = Arc::clone(&events_srv);
+                let started_srv = Arc::clone(&started_srv);
+                let gate_srv = Arc::clone(&gate_srv);
+                let fail_srv = Arc::clone(&fail_srv);
+                async move {
+                    let q_str = q.unwrap_or_default();
+                    let ev = q_str
+                        .split('&')
+                        .find_map(|p| {
+                            p.split_once('=')
+                                .filter(|(k, _)| *k == "event")
+                                .map(|(_, v)| v.to_string())
+                        })
+                        .unwrap_or_else(|| "none".into());
+                    events_srv.lock().unwrap().push(ev.clone());
+                    if fail_srv.load(Ordering::Relaxed) {
+                        return (StatusCode::INTERNAL_SERVER_ERROR, b"fail".to_vec());
+                    }
+                    if ev == "started" {
+                        started_srv.notify_one();
+                        gate_srv.notified().await;
+                    }
+                    (StatusCode::OK, b"d8:intervali1800e5:peers0:e".to_vec())
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut info = std::collections::BTreeMap::new();
+        info.insert(
+            b"length".to_vec(),
+            crate::bencode::BencodeValue::Int(16_384),
+        );
+        info.insert(
+            b"name".to_vec(),
+            crate::bencode::BencodeValue::Bytes(b"inflight.bin".to_vec()),
+        );
+        info.insert(
+            b"piece length".to_vec(),
+            crate::bencode::BencodeValue::Int(16_384),
+        );
+        info.insert(
+            b"pieces".to_vec(),
+            crate::bencode::BencodeValue::Bytes(vec![0xAA; 20]),
+        );
+        let mut root = std::collections::BTreeMap::new();
+        root.insert(
+            b"announce".to_vec(),
+            crate::bencode::BencodeValue::Bytes(format!("http://{addr}/announce").into_bytes()),
+        );
+        root.insert(b"info".to_vec(), crate::bencode::BencodeValue::Dict(info));
+        let meta = TorrentMetainfo::from_bytes(&crate::bencode::BencodeValue::Dict(root).encode())
+            .unwrap();
+
+        let cfg = BtNativeConfig {
+            resume_dir: dir.path().join("resume"),
+            download_dir: dir.path().join("dl"),
+            ssrf_mitigation: false,
+            private_tracker_mode: PrivateTrackerMode::PublicAllowed,
+            ..Default::default()
+        };
+        let policy = SwarmPolicy::derive_with_strict(&meta, &cfg, false);
+        let entry = Arc::new(TorrentRuntimeEntry::new(
+            meta,
+            policy,
+            dir.path().join("dl"),
+            None,
+            vec![],
+            TransferState::Downloading,
+            Bitfield::new(1),
+            0,
+            0,
+            0,
+            None,
+            Utc::now(),
+            None,
+            0,
+            0,
+            false,
+        ));
+        let coord = SwarmCoordinator::new(
+            cfg,
+            *b"-MN0006-000000000104",
+            Client::builder().no_proxy().build().unwrap(),
+            DiskIoEngine::new(64 * 1024),
+            EventBus::default(),
+            Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            Arc::new(BtTelemetryCounters::default()),
+            Arc::new(BtTuningDials::default()),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        // 1. Cancel `Started` mid-flight -> `pending_stopped` remains true -> `stop_swarm` emits `stopped`!
+        let swarm_tok = CancellationToken::new();
+        *entry.swarm_cancel.lock().unwrap() = Some(swarm_tok.clone());
+        let c1 = coord.clone();
+        let e1 = Arc::clone(&entry);
+        let tok_c = swarm_tok.clone();
+        let ann_task = tokio::spawn(async move {
+            tokio::select! {
+                _ = tok_c.cancelled() => {},
+                _ = c1.announce_event(&e1, AnnounceEvent::Started, true) => {},
+            }
+        });
+        started_hit.notified().await;
+        assert!(entry.tracker.lock().unwrap().pending_stopped);
+        coord.stop_swarm(&entry, true).await;
+        let _ = ann_task.await;
+        gate.notify_waiters();
+        assert!(
+            events.lock().unwrap().contains(&"stopped".to_string()),
+            "mid-flight canceled Started must still permit stop_swarm to emit stopped: {:?}",
+            *events.lock().unwrap()
+        );
+
+        // 2. Clean non-cancelled 500 failure on Started restores `pending_stopped` to false.
+        fail_mode.store(true, Ordering::Relaxed);
+        let _ = coord
+            .announce_event(&entry, AnnounceEvent::Started, true)
+            .await;
+        assert!(!entry.tracker.lock().unwrap().pending_stopped);
+        assert!(entry.tracker.lock().unwrap().pending_started);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn fetching_metadata_announces_left_16384_and_is_seeding_false() {
+        use axum::{extract::RawQuery, routing::get, Router};
+
+        let queries = Arc::new(Mutex::new(Vec::<String>::new()));
+        let queries_srv = Arc::clone(&queries);
+        let app = Router::new().route(
+            "/announce",
+            get(move |RawQuery(q): RawQuery| {
+                let queries_srv = Arc::clone(&queries_srv);
+                async move {
+                    queries_srv.lock().unwrap().push(q.unwrap_or_default());
+                    b"d8:intervali1800e5:peers0:e".to_vec()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut meta = crate::parse_magnet_uri(&format!(
+            "magnet:?xt=urn:btih:0102030405060708090a0b0c0d0e0f1011121314&tr=http%3A%2F%2F{addr}%2Fannounce"
+        ))
+        .unwrap()
+        .0;
+        meta.is_private = false;
+        let cfg = BtNativeConfig {
+            resume_dir: dir.path().join("resume"),
+            download_dir: dir.path().join("dl"),
+            ssrf_mitigation: false,
+            private_tracker_mode: PrivateTrackerMode::PublicAllowed,
+            ..Default::default()
+        };
+        let policy = SwarmPolicy::derive_with_strict(&meta, &cfg, false);
+        let entry = Arc::new(TorrentRuntimeEntry::new(
+            meta,
+            policy,
+            dir.path().join("dl"),
+            None,
+            vec![],
+            TransferState::FetchingMetadata,
+            Bitfield::new(0),
+            0,
+            0,
+            0,
+            None,
+            Utc::now(),
+            None,
+            0,
+            0,
+            false,
+        ));
+        let coord = SwarmCoordinator::new(
+            cfg,
+            *b"-MN0006-000000000105",
+            Client::builder().no_proxy().build().unwrap(),
+            DiskIoEngine::new(64 * 1024),
+            EventBus::default(),
+            Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            Arc::new(BtTelemetryCounters::default()),
+            Arc::new(BtTuningDials::default()),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let _ = coord
+            .announce_event(&entry, AnnounceEvent::Started, true)
+            .await;
+        let q = queries.lock().unwrap().pop().expect("announce recorded");
+        assert!(
+            q.contains("left=16384"),
+            "FetchingMetadata must report left=16384, got: {q}"
+        );
+        assert!(
+            !q.contains("numwant=0"),
+            "FetchingMetadata must request peers (is_seeding=false), got: {q}"
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn finish_piece_write_duplicate_commit_does_not_double_count_downloaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = Arc::new(dummy_runtime_entry(dir.path()));
+        let coord = SwarmCoordinator::new(
+            BtNativeConfig {
+                min_free_disk_gib: 0.0,
+                ..Default::default()
+            },
+            *b"-MN0006-000000000106",
+            Client::builder().no_proxy().build().unwrap(),
+            DiskIoEngine::new(64 * 1024),
+            EventBus::default(),
+            Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            Arc::new(BtTelemetryCounters::default()),
+            Arc::new(BtTuningDials::default()),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let epoch = entry.lifecycle_epoch.load(Ordering::Acquire);
+        coord
+            .finish_piece_write(&entry, 0, 16_384, vec![1], epoch, Ok(()))
+            .await;
+        // Simulate a late duplicate finish_piece_write for the same piece before epoch bump.
+        coord
+            .finish_piece_write(&entry, 0, 16_384, vec![2], epoch, Ok(()))
+            .await;
+        assert_eq!(entry.tracker.lock().unwrap().session_downloaded, 16_384);
+        assert_eq!(
+            coord
+                .telemetry
+                .total_verified_downloaded_bytes
+                .load(Ordering::Relaxed),
+            16_384
+        );
+        assert_eq!(
+            coord
+                .telemetry
+                .total_pieces_verified
+                .load(Ordering::Relaxed),
+            1
+        );
+    }
+
+    #[cfg(feature = "bt-public-discovery")]
+    #[tokio::test]
+    async fn bep9_handle_ut_metadata_data_enforces_disk_reserve_start_paused_and_no_dup_started() {
+        use crate::bencode::BencodeValue;
+        use crate::public_discovery::metadata_exchange::{MetadataAssembler, METADATA_PIECE_SIZE};
+        use axum::{extract::RawQuery, routing::get, Router};
+        use sha1::{Digest, Sha1};
+
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_srv = Arc::clone(&seen);
+        let app = Router::new().route(
+            "/announce",
+            get(move |RawQuery(q): RawQuery| {
+                let seen_srv = Arc::clone(&seen_srv);
+                async move {
+                    seen_srv.lock().unwrap().push(q.unwrap_or_default());
+                    b"d8:intervali1800e5:peers0:e".to_vec()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let make_raw_info = |name: &str| -> (Vec<u8>, [u8; 20]) {
+            let mut info = BTreeMap::new();
+            info.insert(
+                b"name".to_vec(),
+                BencodeValue::Bytes(name.as_bytes().to_vec()),
+            );
+            info.insert(b"length".to_vec(), BencodeValue::Int(16_384));
+            info.insert(b"piece length".to_vec(), BencodeValue::Int(16_384));
+            info.insert(
+                b"pieces".to_vec(),
+                BencodeValue::Bytes(Sha1::digest(vec![0xCCu8; 16_384]).to_vec()),
+            );
+            let raw_info = BencodeValue::Dict(info).encode();
+            let hash_v1: [u8; 20] = Sha1::digest(&raw_info).into();
+            assert!(raw_info.len() <= METADATA_PIECE_SIZE);
+            (raw_info, hash_v1)
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let dl_dir = dir.path().join("dl");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+
+        let mk_entry = |hash_v1: [u8; 20], cfg: &BtNativeConfig, start_paused: bool| {
+            let mut placeholder =
+                crate::parse_magnet_uri(&format!("magnet:?xt=urn:btih:{}", hex::encode(hash_v1)))
+                    .unwrap()
+                    .0;
+            placeholder.is_private = false;
+            let policy = SwarmPolicy::derive_with_strict(&placeholder, cfg, false);
+            let entry = Arc::new(TorrentRuntimeEntry::new(
+                placeholder,
+                policy,
+                dl_dir.clone(),
+                None,
+                vec![],
+                TransferState::FetchingMetadata,
+                Bitfield::new(0),
+                0,
+                0,
+                0,
+                None,
+                Utc::now(),
+                None,
+                0,
+                0,
+                false,
+            ));
+            entry
+                .start_paused_after_metadata
+                .store(start_paused, Ordering::Relaxed);
+            *entry.metadata_fetch.lock().unwrap() = Some(MetadataFetchState {
+                assembler: MetadataAssembler::new(hash_v1),
+                trackers: vec![format!("http://{addr}/announce")],
+                in_flight: HashMap::new(),
+                rejected_by: HashMap::new(),
+                started_at: Instant::now(),
+                reset_count: 0,
+                _permit: None,
+            });
+            entry
+        };
+
+        // 1. start_paused_after_metadata = true -> Paused, stops swarm, does NOT send Started.
+        let cfg_paused = BtNativeConfig {
+            resume_dir: dir.path().join("res1"),
+            download_dir: dl_dir.clone(),
+            private_tracker_mode: PrivateTrackerMode::PublicAllowed,
+            ssrf_mitigation: false,
+            min_free_disk_gib: 0.0,
+            ..Default::default()
+        };
+        let coord1 = SwarmCoordinator::new(
+            cfg_paused.clone(),
+            *b"-MN0100-123456789021",
+            Client::builder().no_proxy().build().unwrap(),
+            DiskIoEngine::new(64 * 1024),
+            EventBus::default(),
+            Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            Arc::new(BtTelemetryCounters::default()),
+            Arc::new(BtTuningDials::default()),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (raw1, h1) = make_raw_info("paused_mag.bin");
+        let e1 = mk_entry(h1, &cfg_paused, true);
+        let tok1 = CancellationToken::new();
+        *e1.swarm_cancel.lock().unwrap() = Some(tok1.clone());
+        coord1
+            .handle_ut_metadata_data(
+                &e1,
+                1,
+                "127.0.0.1:6881".parse().unwrap(),
+                0,
+                raw1.len(),
+                raw1,
+            )
+            .await;
+        assert_eq!(e1.current_state(), TransferState::Paused);
+        assert!(tok1.is_cancelled());
+        assert!(!dl_dir.join("paused_mag.bin").exists());
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "start_paused must not announce Started"
+        );
+
+        // 2. min_free_disk_gib exceeded -> Paused, stops swarm, no preallocation.
+        let cfg_lowdisk = BtNativeConfig {
+            resume_dir: dir.path().join("res2"),
+            download_dir: dl_dir.clone(),
+            private_tracker_mode: PrivateTrackerMode::PublicAllowed,
+            ssrf_mitigation: false,
+            min_free_disk_gib: 1_000_000.0,
+            ..Default::default()
+        };
+        let coord2 = SwarmCoordinator::new(
+            cfg_lowdisk.clone(),
+            *b"-MN0100-123456789022",
+            Client::builder().no_proxy().build().unwrap(),
+            DiskIoEngine::new(64 * 1024),
+            EventBus::default(),
+            Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            Arc::new(BtTelemetryCounters::default()),
+            Arc::new(BtTuningDials::default()),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (raw2, h2) = make_raw_info("lowdisk_mag.bin");
+        let e2 = mk_entry(h2, &cfg_lowdisk, false);
+        let tok2 = CancellationToken::new();
+        *e2.swarm_cancel.lock().unwrap() = Some(tok2.clone());
+        coord2
+            .handle_ut_metadata_data(
+                &e2,
+                1,
+                "127.0.0.1:6881".parse().unwrap(),
+                0,
+                raw2.len(),
+                raw2,
+            )
+            .await;
+        assert_eq!(e2.current_state(), TransferState::Paused);
+        assert!(tok2.is_cancelled());
+        assert!(!dl_dir.join("lowdisk_mag.bin").exists());
+        assert!(e2
+            .tracker_status
+            .lock()
+            .unwrap()
+            .as_deref()
+            .unwrap_or("")
+            .contains("low free disk space"));
+
+        // 3. session_started = true already during FetchingMetadata -> Downloading without duplicate Started.
+        let (raw3, h3) = make_raw_info("nodup_mag.bin");
+        let e3 = mk_entry(h3, &cfg_paused, false);
+        e3.tracker.lock().unwrap().session_started = true;
+        coord1
+            .handle_ut_metadata_data(
+                &e3,
+                1,
+                "127.0.0.1:6881".parse().unwrap(),
+                0,
+                raw3.len(),
+                raw3,
+            )
+            .await;
+        assert_eq!(e3.current_state(), TransferState::Downloading);
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "must not emit duplicate Started after BEP-9"
+        );
+        coord1.drain_detached_stops(Duration::from_secs(2)).await;
+        coord2.drain_detached_stops(Duration::from_secs(2)).await;
+        srv.abort();
+    }
+
+    #[cfg(not(feature = "bt-public-discovery"))]
+    #[tokio::test]
+    async fn swarm_announce_respects_dynamic_blocked_trackers_and_strict_whitelist_toggle() {
+        use monarr_metainfo::bencode::BencodeValue;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let socks_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_addr = socks_ln.local_addr().unwrap();
+        let seen_hosts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_hosts_c = Arc::clone(&seen_hosts);
+
+        // Minimal SOCKS5h mock that answers HTTP 200 empty-peers bencode for allowed hosts
+        // and HTTP 302 redirect to blocked.dynamic.example when path asks for redirect.
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = socks_ln.accept().await else {
+                    break;
+                };
+                let seen_c = Arc::clone(&seen_hosts_c);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4];
+                    if s.read_exact(&mut buf[..2]).await.is_err() {
+                        return;
+                    }
+                    let nm = buf[1] as usize;
+                    let mut methods = vec![0u8; nm];
+                    let _ = s.read_exact(&mut methods).await;
+                    let _ = s.write_all(&[0x05, 0x00]).await;
+
+                    let mut hdr = [0u8; 4];
+                    if s.read_exact(&mut hdr).await.is_err() {
+                        return;
+                    }
+                    let target_host = match hdr[3] {
+                        0x03 => {
+                            let mut l = [0u8; 1];
+                            let _ = s.read_exact(&mut l).await;
+                            let mut dom = vec![0u8; l[0] as usize];
+                            let _ = s.read_exact(&mut dom).await;
+                            String::from_utf8_lossy(&dom).into_owned()
+                        }
+                        0x01 => {
+                            let mut ip = [0u8; 4];
+                            let _ = s.read_exact(&mut ip).await;
+                            std::net::Ipv4Addr::from(ip).to_string()
+                        }
+                        _ => return,
+                    };
+                    let mut pbuf = [0u8; 2];
+                    let _ = s.read_exact(&mut pbuf).await;
+                    seen_c.lock().unwrap().push(target_host.clone());
+                    let _ = s
+                        .write_all(&[0x05, 0x00, 0x00, 0x01, 10, 0, 0, 2, 0x00, 0x50])
+                        .await;
+
+                    let mut req_buf = vec![0u8; 4096];
+                    let n = s.read(&mut req_buf).await.unwrap_or(0);
+                    let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                    if req_str.contains("GET /redirect?") || req_str.contains("GET /redirect ") {
+                        let resp = "HTTP/1.1 302 Found\r\nLocation: http://blocked.dynamic.example:8080/announce\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else {
+                        let body = b"d8:intervali1800e5:peers0:e";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                        let _ = s.write_all(body).await;
+                    }
+                });
+            }
+        });
+
+        let cfg = BtNativeConfig {
+            resume_dir: dir.path().join("res"),
+            download_dir: dir.path().join("dl"),
+            private_tracker_mode: PrivateTrackerMode::AlwaysStrict,
+            use_default_strict_whitelist: false,
+            ssrf_mitigation: true,
+            proxy_url: Some(format!("socks5h://{socks_addr}")),
+            ..Default::default()
+        };
+        let coord = SwarmCoordinator::new(
+            cfg.clone(),
+            *b"-MN0100-123456789033",
+            Client::builder().no_proxy().build().unwrap(),
+            DiskIoEngine::new(64 * 1024),
+            EventBus::default(),
+            Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            Arc::new(BtTelemetryCounters::default()),
+            Arc::new(BtTuningDials::default()),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let build_entry = |url: &str, name: &str| {
+            let mut info = BTreeMap::new();
+            info.insert(
+                b"name".to_vec(),
+                BencodeValue::Bytes(name.as_bytes().to_vec()),
+            );
+            info.insert(b"length".to_vec(), BencodeValue::Int(16_384));
+            info.insert(b"piece length".to_vec(), BencodeValue::Int(16_384));
+            info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![0xAA; 20]));
+            info.insert(b"private".to_vec(), BencodeValue::Int(1));
+            let mut root = BTreeMap::new();
+            root.insert(
+                b"announce".to_vec(),
+                BencodeValue::Bytes(url.as_bytes().to_vec()),
+            );
+            root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+            let meta = TorrentMetainfo::from_bytes(&BencodeValue::Dict(root).encode()).unwrap();
+            let policy = SwarmPolicy::derive(&meta, &cfg);
+            Arc::new(TorrentRuntimeEntry::new(
+                meta,
+                policy,
+                dir.path().join("dl"),
+                None,
+                vec![],
+                TransferState::Downloading,
+                Bitfield::new(1),
+                0,
+                0,
+                0,
+                None,
+                Utc::now(),
+                None,
+                0,
+                0,
+                false,
+            ))
+        };
+
+        // 1. With use_default_strict_whitelist=false, landof.tv announces succeed via SOCKS5h!
+        let e_btn = build_entry("http://landof.tv:8080/announce", "policy_btn");
+        let res_ok = coord
+            .announce_event(&e_btn, AnnounceEvent::Started, true)
+            .await;
+        assert!(
+            res_ok.as_deref().is_some_and(|s| s.starts_with("ok ")),
+            "expected ok announce status, got {res_ok:?}"
+        );
+        assert!(seen_hosts.lock().unwrap().iter().any(|h| h == "landof.tv"));
+
+        // 2. Updating runtime_blocked_trackers dynamically blocks future announces AND parked stops AND SOCKS5 redirects!
+        coord.update_runtime_blocked_trackers(vec!["blocked.dynamic.example".to_string()]);
+        let e_redir = build_entry("http://good.public.example:8080/redirect", "policy_redir");
+        let res_redir = coord
+            .announce_event(&e_redir, AnnounceEvent::Started, true)
+            .await;
+        assert!(
+            res_redir
+                .as_deref()
+                .is_some_and(|m| m.contains("blocked_trackers")),
+            "expected SOCKS5 redirect to blocked.dynamic.example to fail, got {res_redir:?}"
+        );
+
+        let e_blk = build_entry(
+            "http://sub.blocked.dynamic.example:8080/announce",
+            "policy_blk",
+        );
+        let res_blk = coord
+            .announce_event(&e_blk, AnnounceEvent::Started, true)
+            .await;
+        assert!(res_blk
+            .as_deref()
+            .is_some_and(|m| m.contains("blocked_trackers")));
+
+        let mut owed = ParkedStop {
+            announce_url: "http://landof.tv:8080/announce".to_string(),
+            key: "k1".to_string(),
+            tracker_id: None,
+            uploaded: 0,
+            downloaded: 0,
+            left: 0,
+            corrupt: 0,
+            attempts: 0,
+        };
+        let stop_out = coord
+            .send_parked_stop(
+                &e_btn.metainfo_arc(),
+                6881,
+                &mut owed,
+                Duration::from_secs(2),
+            )
+            .await;
+        assert_eq!(stop_out, crate::tracker::ParkedStopOutcome::Delivered);
+
+        let mut owed_blocked = ParkedStop {
+            announce_url: "http://blocked.dynamic.example:8080/announce".to_string(),
+            key: "k2".to_string(),
+            tracker_id: None,
+            uploaded: 0,
+            downloaded: 0,
+            left: 0,
+            corrupt: 0,
+            attempts: 0,
+        };
+        let blocked_stop_out = coord
+            .send_parked_stop(
+                &e_btn.metainfo_arc(),
+                6881,
+                &mut owed_blocked,
+                Duration::from_secs(2),
+            )
+            .await;
+        assert_eq!(
+            blocked_stop_out,
+            crate::tracker::ParkedStopOutcome::PermanentReject
+        );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn public_stopped_announce_keeps_active_tier_affinity_without_secondary_clobber() {
+        use monarr_metainfo::bencode::BencodeValue;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let ln1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr1 = ln1.local_addr().unwrap();
+        let hits1 = Arc::new(AtomicUsize::new(0));
+        let hits1_c = Arc::clone(&hits1);
+        let srv1 = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = ln1.accept().await else {
+                    break;
+                };
+                hits1_c.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                let body = b"d8:intervali1800e8:completei10e5:peers0:e";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+                let _ = s.write_all(body).await;
+            }
+        });
+
+        let ln2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = ln2.local_addr().unwrap();
+        let hits2 = Arc::new(AtomicUsize::new(0));
+        let hits2_c = Arc::clone(&hits2);
+        let srv2 = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = ln2.accept().await else {
+                    break;
+                };
+                hits2_c.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = BtNativeConfig {
+            resume_dir: dir.path().join("res"),
+            download_dir: dir.path().join("dl"),
+            private_tracker_mode: PrivateTrackerMode::PublicAllowed,
+            require_private_torrents: false,
+            ssrf_mitigation: false,
+            ..Default::default()
+        };
+        let coord = SwarmCoordinator::new(
+            cfg.clone(),
+            *b"-MN0100-123456789044",
+            Client::builder().no_proxy().build().unwrap(),
+            DiskIoEngine::new(64 * 1024),
+            EventBus::default(),
+            Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            Arc::new(BtTelemetryCounters::default()),
+            Arc::new(BtTuningDials::default()),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let url1 = format!("http://{addr1}/announce");
+        let url2 = format!("http://{addr2}/announce");
+        let mut info = BTreeMap::new();
+        info.insert(
+            b"name".to_vec(),
+            BencodeValue::Bytes(b"pub-ubuntu.iso".to_vec()),
+        );
+        info.insert(b"length".to_vec(), BencodeValue::Int(16_384));
+        info.insert(b"piece length".to_vec(), BencodeValue::Int(16_384));
+        info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![0xBB; 20]));
+        let mut root = BTreeMap::new();
+        root.insert(
+            b"announce".to_vec(),
+            BencodeValue::Bytes(url1.as_bytes().to_vec()),
+        );
+        root.insert(
+            b"announce-list".to_vec(),
+            BencodeValue::List(vec![
+                BencodeValue::List(vec![BencodeValue::Bytes(url1.as_bytes().to_vec())]),
+                BencodeValue::List(vec![BencodeValue::Bytes(url2.as_bytes().to_vec())]),
+            ]),
+        );
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        let meta = TorrentMetainfo::from_bytes(&BencodeValue::Dict(root).encode()).unwrap();
+        let policy = SwarmPolicy::derive(&meta, &cfg);
+        let entry = Arc::new(TorrentRuntimeEntry::new(
+            meta,
+            policy,
+            dir.path().join("dl"),
+            None,
+            vec![],
+            TransferState::Downloading,
+            Bitfield::new(1),
+            0,
+            0,
+            0,
+            None,
+            Utc::now(),
+            None,
+            0,
+            0,
+            false,
+        ));
+
+        let st_res = coord
+            .announce_event(&entry, AnnounceEvent::Started, true)
+            .await;
+        assert!(st_res.as_deref().is_some_and(|s| s.starts_with("ok ")));
+        assert_eq!(hits1.load(Ordering::SeqCst), 1);
+        assert_eq!(hits2.load(Ordering::SeqCst), 0);
+
+        let stop_res = coord
+            .announce_event(&entry, AnnounceEvent::Stopped, true)
+            .await;
+        assert!(
+            stop_res.as_deref().is_some_and(|s| s.starts_with("ok ")),
+            "Stopped should hit active tier 1 cleanly instead of tier 2, got {stop_res:?}"
+        );
+        assert_eq!(hits1.load(Ordering::SeqCst), 2);
+        assert_eq!(hits2.load(Ordering::SeqCst), 0);
+
+        srv1.abort();
+        srv2.abort();
     }
 }

@@ -1,4 +1,5 @@
-use crate::config::{StandaloneBtConfig, MIN_NON_LOOPBACK_TOKEN_LEN};
+use crate::capmail::{inspect_key_file_permissions, CapMailRuntime};
+use crate::config::{DeploymentMode, StandaloneBtConfig, MIN_NON_LOOPBACK_TOKEN_LEN};
 use crate::control::StandaloneBtControlPlane;
 use crate::qbit::{build_qbit_compat_config, StandaloneQbitBackend, StandaloneQbitBridge};
 use axum::body::Bytes;
@@ -9,23 +10,31 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
+use monarr_capmail::{
+    decode_ed25519_pubkey_b64, CapabilityError, SemanticCard, CAP_TOKEN_PREFIX,
+    MAX_OUTBOUND_POW_BITS,
+};
 use monarr_core::config::PrivateTrackerMode;
 use monarr_core::{ModuleId, MonarrError};
 use monarr_kernel::ControlPlane;
-use monarr_mcp::{McpServer, MAX_MCP_MESSAGE_BYTES};
+use monarr_mcp::{McpCallerPolicy, McpServer, MAX_MCP_MESSAGE_BYTES};
 use monarr_metainfo::metainfo::MAX_TORRENT_BYTES;
 use monarr_qbit_compat::{QbitCompatBridge, QbitCompatStatsHandle};
 use monarr_storage::StorageEngine;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+const CAPMAIL_BODY_LIMIT_BYTES: usize = 64 * 1024;
+
 #[derive(Clone)]
 pub struct HttpState {
     pub control: Arc<StandaloneBtControlPlane>,
     pub mcp: Arc<McpServer>,
+    pub capmail: Arc<CapMailRuntime>,
     pub config_path: Option<PathBuf>,
     pub total_requests: Arc<AtomicU64>,
     pub mcp_requests: Arc<AtomicU64>,
@@ -36,11 +45,13 @@ impl HttpState {
     pub fn new(
         control: Arc<StandaloneBtControlPlane>,
         mcp: Arc<McpServer>,
+        capmail: Arc<CapMailRuntime>,
         config_path: Option<PathBuf>,
     ) -> Self {
         Self {
             control,
             mcp,
+            capmail,
             config_path,
             total_requests: Arc::new(AtomicU64::new(0)),
             mcp_requests: Arc::new(AtomicU64::new(0)),
@@ -88,9 +99,21 @@ pub fn build_router(mut state: HttpState, cfg: &StandaloneBtConfig) -> Router {
         base_router = base_router.route(&normalized_mcp_path, post(mcp_handler));
     }
 
-    let mut app = base_router
-        .layer(DefaultBodyLimit::max(MAX_MCP_MESSAGE_BYTES))
-        .with_state(state);
+    let mut app = base_router.layer(DefaultBodyLimit::max(MAX_MCP_MESSAGE_BYTES));
+
+    if cfg.capmail_active() {
+        let capmail_router = Router::new()
+            .route("/api/v1/capmail/status", get(api_capmail_status_handler))
+            .route("/api/v1/capmail/revoke", post(api_capmail_revoke_handler))
+            .route(
+                "/api/v1/capmail/approvals/decision",
+                post(api_capmail_approval_decision_handler),
+            )
+            .layer(DefaultBodyLimit::max(CAPMAIL_BODY_LIMIT_BYTES));
+        app = app.merge(capmail_router);
+    }
+
+    let mut app = app.with_state(state);
 
     if let Some(qbit_r) = qbit_router {
         if cfg.qbit.url_base.is_empty() {
@@ -100,7 +123,153 @@ pub fn build_router(mut state: HttpState, cfg: &StandaloneBtConfig) -> Router {
         }
     }
 
-    app.layer(middleware::from_fn(security_headers_middleware))
+    let is_loopback_bind = cfg
+        .parse_http_bind()
+        .is_ok_and(|addr| addr.ip().is_loopback());
+    let guard_cfg = HostAndOriginGuardConfig {
+        is_loopback_bind,
+        mcp_http_path: normalized_mcp_path,
+    };
+
+    app.layer(middleware::from_fn_with_state(
+        guard_cfg,
+        host_and_origin_guard_middleware,
+    ))
+    .layer(middleware::from_fn(security_headers_middleware))
+}
+
+#[derive(Clone)]
+struct HostAndOriginGuardConfig {
+    is_loopback_bind: bool,
+    mcp_http_path: String,
+}
+
+fn parse_host_header(raw: &str) -> Option<(String, Option<u16>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        || trimmed.contains('@')
+        || trimmed.contains('/')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+    {
+        return None;
+    }
+    if trimmed.starts_with('[') {
+        let end = trimmed.find(']')?;
+        let host_lit = &trimmed[..=end];
+        let inner = &host_lit[1..end];
+        inner.parse::<std::net::Ipv6Addr>().ok()?;
+        let rest = &trimmed[end + 1..];
+        let port = if rest.is_empty() {
+            None
+        } else {
+            let p_str = rest.strip_prefix(':')?;
+            let p: u16 = p_str.parse().ok()?;
+            if p == 0 {
+                return None;
+            }
+            Some(p)
+        };
+        return Some((host_lit.to_ascii_lowercase(), port));
+    }
+    if trimmed.contains('[') || trimmed.contains(']') {
+        return None;
+    }
+    if let Some((host, port_str)) = trimmed.split_once(':') {
+        if host.is_empty() || port_str.contains(':') {
+            return None;
+        }
+        let p: u16 = port_str.parse().ok()?;
+        if p == 0 {
+            return None;
+        }
+        Some((host.to_ascii_lowercase(), Some(p)))
+    } else {
+        Some((trimmed.to_ascii_lowercase(), None))
+    }
+}
+
+fn origin_matches_host(origin_raw: &str, host_name: &str, host_port: Option<u16>) -> bool {
+    let Ok(parsed) = url::Url::parse(origin_raw.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || !matches!(parsed.path(), "" | "/")
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return false;
+    }
+    let Some(orig_host) = parsed.host_str() else {
+        return false;
+    };
+    if !orig_host.eq_ignore_ascii_case(host_name) {
+        return false;
+    }
+    match host_port {
+        Some(hp) => parsed.port_or_known_default() == Some(hp),
+        None => parsed.port().is_none(),
+    }
+}
+
+async fn host_and_origin_guard_middleware(
+    State(guard): State<HostAndOriginGuardConfig>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path();
+    let is_guarded_origin_path = path == "/mcp"
+        || path == guard.mcp_http_path
+        || path == "/metrics"
+        || path == "/api/v1"
+        || path.starts_with("/api/v1/");
+
+    let host_headers: Vec<_> = req.headers().get_all(header::HOST).iter().collect();
+    if host_headers.len() > 1 {
+        return json_error(StatusCode::FORBIDDEN, "ambiguous Host header");
+    }
+    let origin_headers: Vec<_> = req.headers().get_all(header::ORIGIN).iter().collect();
+    if is_guarded_origin_path && origin_headers.len() > 1 {
+        return json_error(StatusCode::FORBIDDEN, "ambiguous Origin header");
+    }
+
+    if let Some(host_val) = host_headers.first() {
+        let Some((host_name, host_port)) = host_val.to_str().ok().and_then(parse_host_header)
+        else {
+            return json_error(StatusCode::FORBIDDEN, "invalid Host header");
+        };
+        if guard.is_loopback_bind
+            && !matches!(host_name.as_str(), "127.0.0.1" | "localhost" | "[::1]")
+        {
+            return json_error(
+                StatusCode::FORBIDDEN,
+                "non-loopback Host header rejected on loopback bind",
+            );
+        }
+        if is_guarded_origin_path {
+            if let Some(origin_val) = origin_headers.first() {
+                let ok = origin_val
+                    .to_str()
+                    .ok()
+                    .is_some_and(|o| origin_matches_host(o, &host_name, host_port));
+                if !ok {
+                    return json_error(StatusCode::FORBIDDEN, "cross-origin request blocked");
+                }
+            }
+        }
+    } else if !origin_headers.is_empty() {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "Origin header without Host header is forbidden",
+        );
+    }
+
+    next.run(req).await
 }
 
 async fn security_headers_middleware(req: Request, next: Next) -> Response {
@@ -151,7 +320,11 @@ fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
     None
 }
 
-async fn check_bearer_auth(st: &HttpState, headers: &HeaderMap) -> bool {
+async fn authenticate_http_request(
+    st: &HttpState,
+    headers: &HeaderMap,
+    required_http_scope: Option<&str>,
+) -> std::result::Result<Option<McpCallerPolicy>, Response> {
     let cfg_token = {
         let cfg = st.control.config.read().await;
         cfg.mcp
@@ -160,13 +333,62 @@ async fn check_bearer_auth(st: &HttpState, headers: &HeaderMap) -> bool {
             .filter(|s| !s.is_empty())
             .map(|s| s.expose_secret().to_string())
     };
-    let Some(expected) = cfg_token else {
-        return true;
-    };
-    let Some(presented) = extract_bearer_token(headers) else {
-        return false;
-    };
-    constant_time_eq_bytes(presented.as_bytes(), expected.as_bytes())
+
+    if headers.contains_key(header::AUTHORIZATION) {
+        let Some(presented) = extract_bearer_token(headers) else {
+            return Err(json_error(StatusCode::UNAUTHORIZED, "unauthorized"));
+        };
+        if presented.starts_with(CAP_TOKEN_PREFIX) {
+            if !st.capmail.is_active() {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(json!({
+                        "error": "capmail_disabled",
+                        "message": "CAPMail capability tokens are disabled on local installs (requires [daemon].deployment_mode = \"remote\" and [capmail].enabled = true)",
+                        "status": 403,
+                    })),
+                )
+                    .into_response());
+            }
+            match st
+                .capmail
+                .verify_bearer_capability(presented, required_http_scope)
+                .await
+            {
+                Ok(policy) => return Ok(Some(policy)),
+                Err(cap_err) => {
+                    let status = match cap_err {
+                        CapabilityError::ScopeDenied(_) => StatusCode::FORBIDDEN,
+                        CapabilityError::Malformed(_)
+                        | CapabilityError::SignatureInvalid(_)
+                        | CapabilityError::Expired(_)
+                        | CapabilityError::Revoked(_)
+                        | CapabilityError::ParentRevoked(_) => StatusCode::UNAUTHORIZED,
+                    };
+                    return Err((
+                        status,
+                        Json(json!({
+                            "error": cap_err.code(),
+                            "message": cap_err.to_string(),
+                            "status": status.as_u16(),
+                        })),
+                    )
+                        .into_response());
+                }
+            }
+        }
+        return match cfg_token {
+            Some(expected) if constant_time_eq_bytes(presented.as_bytes(), expected.as_bytes()) => {
+                Ok(None)
+            }
+            _ => Err(json_error(StatusCode::UNAUTHORIZED, "unauthorized")),
+        };
+    }
+
+    if cfg_token.is_some() {
+        return Err(json_error(StatusCode::UNAUTHORIZED, "unauthorized"));
+    }
+    Ok(None)
 }
 
 fn json_error(status: StatusCode, msg: &str) -> Response {
@@ -185,7 +407,10 @@ async fn healthz_handler(State(st): State<HttpState>) -> Response {
     let db_ok = st.control.db.journal_mode().await.is_ok();
     let bt_enabled = st.control.registry.is_enabled_sync(ModuleId::BtNative);
     let summary = st.control.bt.engine_summary_metrics().await;
+    #[cfg(not(feature = "bt-public-bench"))]
     let engine_ok = bt_enabled && !monarr_bt::PUBLIC_DISCOVERY_COMPILED;
+    #[cfg(feature = "bt-public-bench")]
+    let engine_ok = bt_enabled;
     let healthy = db_ok && engine_ok;
 
     let status_code = if healthy {
@@ -211,12 +436,13 @@ async fn healthz_handler(State(st): State<HttpState>) -> Response {
 
 async fn metrics_handler(State(st): State<HttpState>, headers: HeaderMap) -> Response {
     st.total_requests.fetch_add(1, Ordering::Relaxed);
-    if !check_bearer_auth(&st, &headers).await {
-        return json_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = authenticate_http_request(&st, &headers, Some("read")).await {
+        return resp;
     }
 
     let summary = st.control.bt.engine_summary_metrics().await;
     let snap = st.control.bt.telemetry_snapshot().await;
+    let cap_snap = st.capmail.status_snapshot().await;
 
     let mut out = String::with_capacity(2048);
     let _ = writeln!(out, "# HELP monarr_bt_up Daemon health status (1=up).");
@@ -349,6 +575,68 @@ async fn metrics_handler(State(st): State<HttpState>, headers: HeaderMap) -> Res
         st.mcp_requests.load(Ordering::Relaxed)
     );
 
+    let cap_metrics: [(&str, &str, &str, u64); 9] = [
+        (
+            "monarr_bt_capmail_enabled",
+            "gauge",
+            "Whether CAPMail control-plane capability auth and bridge are enabled (1=yes, 0=no).",
+            u64::from(cap_snap.enabled),
+        ),
+        (
+            "monarr_bt_capmail_auth_successes_total",
+            "counter",
+            "Total successful cap1 capability authentications.",
+            cap_snap.counters.auth_successes,
+        ),
+        (
+            "monarr_bt_capmail_auth_denials_total",
+            "counter",
+            "Total rejected cap1 capability authentications or HTTP scope denials.",
+            cap_snap.counters.auth_denials,
+        ),
+        (
+            "monarr_bt_capmail_tokens_revoked_total",
+            "counter",
+            "Total capability tokens revoked via CAPMail.",
+            cap_snap.counters.tokens_revoked,
+        ),
+        (
+            "monarr_bt_capmail_approvals_requested_total",
+            "counter",
+            "Total remote HITL approval requests created.",
+            cap_snap.counters.approvals_requested,
+        ),
+        (
+            "monarr_bt_capmail_approvals_granted_total",
+            "counter",
+            "Total remote HITL approvals consumed for execution.",
+            cap_snap.counters.approvals_granted,
+        ),
+        (
+            "monarr_bt_capmail_approvals_denied_total",
+            "counter",
+            "Total remote HITL approvals denied.",
+            cap_snap.counters.approvals_denied,
+        ),
+        (
+            "monarr_bt_capmail_alerts_sent_total",
+            "counter",
+            "Total CAPMail EventBus operational alerts delivered.",
+            cap_snap.counters.alerts_sent,
+        ),
+        (
+            "monarr_bt_capmail_alerts_failed_total",
+            "counter",
+            "Total CAPMail EventBus operational alert delivery failures.",
+            cap_snap.counters.alerts_failed,
+        ),
+    ];
+    for (name, kind, help, val) in cap_metrics {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} {kind}");
+        let _ = writeln!(out, "{name} {val}");
+    }
+
     (
         StatusCode::OK,
         [(
@@ -360,13 +648,14 @@ async fn metrics_handler(State(st): State<HttpState>, headers: HeaderMap) -> Res
         .into_response()
 }
 
-async fn mcp_handler(State(st): State<HttpState>, headers: HeaderMap, body: Bytes) -> Response {
+async fn mcp_handler(State(st): State<HttpState>, req: Request) -> Response {
     st.total_requests.fetch_add(1, Ordering::Relaxed);
     st.mcp_requests.fetch_add(1, Ordering::Relaxed);
 
-    if !check_bearer_auth(&st, &headers).await {
-        return json_error(StatusCode::UNAUTHORIZED, "unauthorized");
-    }
+    let caller_policy = match authenticate_http_request(&st, req.headers(), Some("mcp")).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
 
     let http_enabled = {
         let cfg = st.control.config.read().await;
@@ -396,7 +685,8 @@ async fn mcp_handler(State(st): State<HttpState>, headers: HeaderMap, body: Byte
             .into_response();
     }
 
-    let is_json_ct = headers
+    let is_json_ct = req
+        .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.split(';').next())
@@ -409,14 +699,18 @@ async fn mcp_handler(State(st): State<HttpState>, headers: HeaderMap, body: Byte
         );
     }
 
-    if body.len() > MAX_MCP_MESSAGE_BYTES {
+    let Ok(body) = axum::body::to_bytes(req.into_body(), MAX_MCP_MESSAGE_BYTES).await else {
         return json_error(
             StatusCode::PAYLOAD_TOO_LARGE,
             &format!("MCP JSON-RPC payload exceeds {MAX_MCP_MESSAGE_BYTES} byte limit"),
         );
-    }
+    };
 
-    match st.mcp.handle_jsonrpc_bytes(&body).await {
+    match st
+        .mcp
+        .handle_jsonrpc_bytes_with_policy(&body, caller_policy.as_ref())
+        .await
+    {
         Some(resp) => (StatusCode::OK, Json(resp)).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
     }
@@ -424,10 +718,11 @@ async fn mcp_handler(State(st): State<HttpState>, headers: HeaderMap, body: Byte
 
 async fn api_status_handler(State(st): State<HttpState>, headers: HeaderMap) -> Response {
     st.total_requests.fetch_add(1, Ordering::Relaxed);
-    if !check_bearer_auth(&st, &headers).await {
-        return json_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = authenticate_http_request(&st, &headers, Some("read")).await {
+        return resp;
     }
 
+    let capmail_snap = st.capmail.status_snapshot().await;
     match st.control.status_json().await {
         Ok(mut val) => {
             let cfg = st.control.config.read().await;
@@ -447,6 +742,10 @@ async fn api_status_handler(State(st): State<HttpState>, headers: HeaderMap) -> 
                 obj.insert(
                     "approved_private_trackers".to_string(),
                     json!(cfg.bt.approved_private_trackers),
+                );
+                obj.insert(
+                    "deployment_mode".to_string(),
+                    json!(cfg.daemon.deployment_mode.as_str()),
                 );
                 obj.insert("mcp_toolsets".to_string(), json!(cfg.mcp.toolsets));
                 obj.insert("mcp_read_only".to_string(), json!(cfg.mcp.read_only));
@@ -482,6 +781,7 @@ async fn api_status_handler(State(st): State<HttpState>, headers: HeaderMap) -> 
                         "active_sessions": st.qbit_stats.as_ref().map_or(0, QbitCompatStatsHandle::active_sessions),
                     }),
                 );
+                obj.insert("capmail".to_string(), json!(capmail_snap));
             }
             (StatusCode::OK, Json(val)).into_response()
         }
@@ -491,8 +791,8 @@ async fn api_status_handler(State(st): State<HttpState>, headers: HeaderMap) -> 
 
 async fn api_doctor_handler(State(st): State<HttpState>, headers: HeaderMap) -> Response {
     st.total_requests.fetch_add(1, Ordering::Relaxed);
-    if !check_bearer_auth(&st, &headers).await {
-        return json_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = authenticate_http_request(&st, &headers, Some("read")).await {
+        return resp;
     }
 
     let cfg = st.control.config.read().await.clone();
@@ -508,13 +808,35 @@ async fn api_doctor_handler(State(st): State<HttpState>, headers: HeaderMap) -> 
 
     // 1. Compile-time public discovery removal
     let pub_ok = !monarr_bt::PUBLIC_DISCOVERY_COMPILED;
+    #[cfg(not(feature = "bt-public-bench"))]
     if !pub_ok {
         has_error = true;
     }
+    #[cfg(feature = "bt-public-bench")]
+    if !pub_ok {
+        has_warn = true;
+    }
+    let pub_status = if pub_ok {
+        "ok"
+    } else if cfg!(feature = "bt-public-bench") {
+        "warn"
+    } else {
+        "error"
+    };
     checks.push(json!({
         "name": "compile_time_zero_discovery",
-        "status": if pub_ok { "ok" } else { "error" },
-        "detail": format!("public_discovery_compiled={}", monarr_bt::PUBLIC_DISCOVERY_COMPILED),
+        "status": pub_status,
+        "detail": if cfg!(feature = "bt-public-bench") {
+            format!(
+                "public_discovery_compiled={}, public_bench_soak_mode=true",
+                monarr_bt::PUBLIC_DISCOVERY_COMPILED
+            )
+        } else {
+            format!(
+                "public_discovery_compiled={}",
+                monarr_bt::PUBLIC_DISCOVERY_COMPILED
+            )
+        },
     }));
 
     // 2. Strict private-tracker enforcement
@@ -590,15 +912,20 @@ async fn api_doctor_handler(State(st): State<HttpState>, headers: HeaderMap) -> 
 
     // 6. Free disk space check
     let avail_gib = disk.free_space_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-    let disk_ok = !disk.accessible
-        || cfg.bt.min_free_disk_gib <= 0.0
-        || avail_gib >= cfg.bt.min_free_disk_gib;
-    if !disk_ok {
+    let disk_ok = disk.accessible
+        && (cfg.bt.min_free_disk_gib <= 0.0 || avail_gib >= cfg.bt.min_free_disk_gib);
+    let disk_status = if !disk.accessible {
+        has_error = true;
+        "error"
+    } else if !disk_ok {
         has_warn = true;
-    }
+        "warn"
+    } else {
+        "ok"
+    };
     checks.push(json!({
         "name": "disk_space",
-        "status": if disk_ok { "ok" } else { "warn" },
+        "status": disk_status,
         "detail": format!(
             "path={}, accessible={}, free_gib={:.2}, min_reserve_gib={:.2}",
             cfg.bt.download_dir.display(),
@@ -700,6 +1027,163 @@ async fn api_doctor_handler(State(st): State<HttpState>, headers: HeaderMap) -> 
         "detail": id_detail,
     }));
 
+    // 11. Network kill-switch / proxy_url validation
+    let (ks_status, ks_detail) = match cfg
+        .bt
+        .proxy_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw_proxy) => match monarr_bt::net_guard::validate_proxy_url(raw_proxy) {
+            Ok(parsed) if matches!(parsed.scheme(), "socks5" | "socks5h") => {
+                if snap.listener_running {
+                    has_error = true;
+                    (
+                        "error",
+                        format!(
+                            "proxy_url={} active but inbound BT listener is still running on port {}",
+                            monarr_core::secret::redact_url_secrets(raw_proxy),
+                            snap.listen_port
+                        ),
+                    )
+                } else {
+                    (
+                        "ok",
+                        format!(
+                            "proxy_url={} (scheme={}, inbound_listener_blocked=true, bind_interface={:?})",
+                            monarr_core::secret::redact_url_secrets(raw_proxy),
+                            parsed.scheme(),
+                            cfg.bt.bind_interface
+                        ),
+                    )
+                }
+            }
+            Ok(parsed) => {
+                has_error = true;
+                (
+                    "error",
+                    format!(
+                        "unsupported proxy_url scheme '{}' (expected socks5:// or socks5h://)",
+                        parsed.scheme()
+                    ),
+                )
+            }
+            Err(e) => {
+                has_error = true;
+                (
+                    "error",
+                    monarr_core::secret::redact_audit_detail(&e.to_string()),
+                )
+            }
+        },
+        None => (
+            "ok",
+            format!(
+                "proxy_url=none, bind_interface={:?}, ssrf_mitigation={}",
+                cfg.bt.bind_interface, cfg.bt.ssrf_mitigation
+            ),
+        ),
+    };
+    checks.push(json!({
+        "name": "network_kill_switch",
+        "status": ks_status,
+        "detail": ks_detail,
+    }));
+
+    // 12. CAPMail Ed25519 key permissions check (.capmail.key 0600 on Unix; absent on local/disabled)
+    if !cfg.capmail_active() && !st.capmail.key_path().exists() {
+        checks.push(json!({
+            "name": "capmail_key_permissions",
+            "status": "ok",
+            "detail": format!(
+                "inactive (deployment_mode={}; .capmail.key not created)",
+                cfg.daemon.deployment_mode.as_str()
+            ),
+        }));
+    } else {
+        let (key_perms_ok, key_mode) = inspect_key_file_permissions(st.capmail.key_path());
+        if !key_perms_ok {
+            has_warn = true;
+        }
+        checks.push(json!({
+            "name": "capmail_key_permissions",
+            "status": if key_perms_ok { "ok" } else { "warn" },
+            "detail": format!(
+                "path={}, mode={}, public_key_b64={}",
+                st.capmail.key_path().display(),
+                key_mode.unwrap_or_else(|| "n/a".to_string()),
+                st.capmail.public_key_b64()
+            ),
+        }));
+    }
+
+    // 13. CAPMail remote-only policy & federation boundary check
+    let cap_snap = st.capmail.status_snapshot().await;
+    if cfg.capmail.enabled && cfg.daemon.deployment_mode != DeploymentMode::Remote {
+        has_error = true;
+        checks.push(json!({
+            "name": "capmail_boundary",
+            "status": "error",
+            "detail": "policy violation: capmail.enabled=true requires daemon.deployment_mode=remote",
+        }));
+    } else if !cfg.capmail_active() {
+        checks.push(json!({
+            "name": "capmail_boundary",
+            "status": "ok",
+            "detail": format!(
+                "deployment_mode={}, enabled=false (CAPMail control-plane capabilities & alerts disabled)",
+                cfg.daemon.deployment_mode.as_str()
+            ),
+        }));
+    } else {
+        let keys_ok = cfg
+            .capmail
+            .trusted_approvers
+            .values()
+            .all(|pk| decode_ed25519_pubkey_b64(pk).is_ok())
+            && cfg
+                .capmail
+                .muddle_server_pubkey_b64
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .is_none_or(|pk| decode_ed25519_pubkey_b64(pk).is_ok());
+        let pow_ok = cfg.capmail.max_outbound_pow_bits <= MAX_OUTBOUND_POW_BITS;
+        let url_https_ok = cfg.capmail.allow_private_endpoints
+            || cfg
+                .capmail
+                .muddle_base_url
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .is_none_or(|u| u.trim().starts_with("https://"));
+        let cap_ok = keys_ok && pow_ok && url_https_ok;
+        if !cap_ok {
+            has_error = true;
+        } else if cfg.capmail.allow_private_endpoints {
+            has_warn = true;
+        }
+        let status_label = if !cap_ok {
+            "error"
+        } else if cfg.capmail.allow_private_endpoints {
+            "warn"
+        } else {
+            "ok"
+        };
+        checks.push(json!({
+            "name": "capmail_boundary",
+            "status": status_label,
+            "detail": format!(
+                "enabled=true, node_domain={}, trusted_approvers={}, require_remote_hitl={}, require_webauthn={}, allow_private_endpoints={}, max_pow_bits={}, revoked_tokens={}",
+                cap_snap.node_domain,
+                cap_snap.trusted_approvers_count,
+                cap_snap.require_remote_approval_for_destructive,
+                cap_snap.require_webauthn_for_approval,
+                cap_snap.allow_private_endpoints,
+                cap_snap.max_outbound_pow_bits,
+                cap_snap.revoked_tokens_count
+            ),
+        }));
+    }
     let overall_status = if has_error {
         "error"
     } else if has_warn {
@@ -719,4 +1203,136 @@ async fn api_doctor_handler(State(st): State<HttpState>, headers: HeaderMap) -> 
         })),
     )
         .into_response()
+}
+
+async fn api_capmail_status_handler(State(st): State<HttpState>, headers: HeaderMap) -> Response {
+    st.total_requests.fetch_add(1, Ordering::Relaxed);
+    if let Err(resp) = authenticate_http_request(&st, &headers, Some("read")).await {
+        return resp;
+    }
+    let snap = st.capmail.status_snapshot().await;
+    (StatusCode::OK, Json(snap)).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct RevokeTokenBody {
+    token_id: String,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn api_capmail_revoke_handler(State(st): State<HttpState>, req: Request) -> Response {
+    st.total_requests.fetch_add(1, Ordering::Relaxed);
+    let caller_policy = match authenticate_http_request(&st, req.headers(), Some("admin")).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+
+    if let Some(ct_hdr) = req.headers().get(header::CONTENT_TYPE) {
+        let is_json = ct_hdr
+            .to_str()
+            .ok()
+            .and_then(|s| s.split(';').next())
+            .map(str::trim)
+            .is_some_and(|ct| ct.eq_ignore_ascii_case("application/json"));
+        if !is_json {
+            return json_error(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Content-Type must be application/json",
+            );
+        }
+    }
+
+    let Ok(body) = axum::body::to_bytes(req.into_body(), CAPMAIL_BODY_LIMIT_BYTES).await else {
+        return json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            &format!("CAPMail revoke payload exceeds {CAPMAIL_BODY_LIMIT_BYTES} byte limit"),
+        );
+    };
+    let parsed: RevokeTokenBody = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, &format!("invalid JSON body: {e}")),
+    };
+
+    let revoked_by = caller_policy
+        .as_ref()
+        .map(|p| p.actor_id.as_str())
+        .unwrap_or("operator");
+
+    match st
+        .capmail
+        .revoke_token(&parsed.token_id, parsed.reason.as_deref(), revoked_by)
+        .await
+    {
+        Ok(rec) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "revocation": rec,
+            })),
+        )
+            .into_response(),
+        Err(MonarrError::Parse(msg)) => json_error(StatusCode::BAD_REQUEST, &msg),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+async fn api_capmail_approval_decision_handler(
+    State(st): State<HttpState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    st.total_requests.fetch_add(1, Ordering::Relaxed);
+
+    if let Some(ct_hdr) = headers.get(header::CONTENT_TYPE) {
+        let is_json = ct_hdr
+            .to_str()
+            .ok()
+            .and_then(|s| s.split(';').next())
+            .map(str::trim)
+            .is_some_and(|ct| ct.eq_ignore_ascii_case("application/json"));
+        if !is_json {
+            return json_error(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Content-Type must be application/json",
+            );
+        }
+    }
+
+    if body.len() > CAPMAIL_BODY_LIMIT_BYTES {
+        return json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            &format!(
+                "CAPMail approval decision payload exceeds {CAPMAIL_BODY_LIMIT_BYTES} byte limit"
+            ),
+        );
+    }
+
+    let card: SemanticCard = match serde_json::from_slice(&body) {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": "invalid_payload",
+                    "message": format!("invalid SemanticCard JSON: {e}"),
+                    "status": 400,
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    match st.capmail.submit_approval_decision(&card).await {
+        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+        Err(err) => (
+            err.status,
+            Json(json!({
+                "error": err.code,
+                "message": err.message,
+                "status": err.status.as_u16(),
+            })),
+        )
+            .into_response(),
+    }
 }

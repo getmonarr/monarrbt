@@ -1,4 +1,6 @@
-use crate::config::{host_matches_domain, normalize_blocked_host, StandaloneBtConfig};
+use crate::config::{
+    host_matches_domain, normalize_blocked_host, CapMailConfig, StandaloneBtConfig,
+};
 use async_trait::async_trait;
 use chrono::Utc;
 use monarr_bt::metainfo::TorrentMetainfo;
@@ -51,6 +53,7 @@ impl Module for McpLifecycleModule {
 /// Standalone `ControlPlane` backed directly by `NativeBtEngine`, `Database`, and `StandaloneBtConfig`.
 pub struct StandaloneBtControlPlane {
     pub config: Arc<RwLock<StandaloneBtConfig>>,
+    pub capmail_cfg: Arc<std::sync::RwLock<CapMailConfig>>,
     pub bt: NativeBtEngine,
     pub db: Database,
     pub events: EventBus,
@@ -66,6 +69,7 @@ impl StandaloneBtControlPlane {
         root_cancel: CancellationToken,
     ) -> Result<Arc<Self>> {
         cfg.validate()?;
+        let capmail_cfg = Arc::new(std::sync::RwLock::new(cfg.capmail.clone()));
         let bt = NativeBtEngine::new(cfg.bt.clone(), db.clone(), storage.clone(), events.clone())?;
         let registry = ModuleRegistry::new(events.clone(), root_cancel);
         registry.register(Arc::new(bt.clone()), true).await;
@@ -73,6 +77,7 @@ impl StandaloneBtControlPlane {
 
         Ok(Arc::new(Self {
             config: Arc::new(RwLock::new(cfg)),
+            capmail_cfg,
             bt,
             db,
             events,
@@ -142,9 +147,53 @@ fn check_blocked_trackers_urls(urls: &[String], blocked_trackers: &[String]) -> 
 
 fn validate_config_patch_policy(
     current: &StandaloneBtConfig,
-    candidate: &StandaloneBtConfig,
+    candidate: &mut StandaloneBtConfig,
     patch: &Value,
 ) -> Result<()> {
+    if current.daemon.deployment_mode != candidate.daemon.deployment_mode
+        || patch.pointer("/daemon/deployment_mode").is_some_and(|v| {
+            v.as_str()
+                .is_none_or(|s| s != current.daemon.deployment_mode.as_str())
+        })
+    {
+        return Err(MonarrError::Policy(
+            "cannot change daemon.deployment_mode via runtime config patch; edit monarr-bt.toml directly and restart"
+                .into(),
+        ));
+    }
+    let mcp_tok_changed = candidate.mcp.auth_token.as_ref().map(|s| s.expose_secret())
+        != current.mcp.auth_token.as_ref().map(|s| s.expose_secret());
+    let mcp_tok_probed = patch
+        .pointer("/mcp/auth_token")
+        .is_some_and(|v| v.as_str() != Some("[REDACTED]"));
+    if mcp_tok_changed || mcp_tok_probed {
+        return Err(MonarrError::Policy(
+            "cannot modify, clear, or probe mcp.auth_token via runtime config patch; edit monarr-bt.toml directly and restart"
+                .into(),
+        ));
+    }
+    if current.mcp.fence_untrusted_data
+        && (!candidate.mcp.fence_untrusted_data
+            || patch
+                .pointer("/mcp/fence_untrusted_data")
+                .and_then(Value::as_bool)
+                == Some(false))
+    {
+        return Err(MonarrError::Policy(
+            "cannot weaken mcp.fence_untrusted_data from true to false via runtime config patch; edit monarr-bt.toml directly and restart"
+                .into(),
+        ));
+    }
+    if candidate.mcp.http_path != current.mcp.http_path
+        || patch
+            .pointer("/mcp/http_path")
+            .is_some_and(|v| v.as_str() != Some(current.mcp.http_path.as_str()))
+    {
+        return Err(MonarrError::Policy(
+            "cannot modify mcp.http_path via runtime config patch; edit monarr-bt.toml directly and restart"
+                .into(),
+        ));
+    }
     if current.mcp.read_only && !candidate.mcp.read_only {
         return Err(MonarrError::Policy(
             "cannot weaken mcp.read_only from true to false via runtime config patch; edit monarr-bt.toml directly and restart"
@@ -305,6 +354,162 @@ fn validate_config_patch_policy(
     {
         return Err(MonarrError::Policy(
             "modifying qbit.enabled, qbit.username, qbit.password, or qbit.url_base via runtime config patch is forbidden; edit monarr-bt.toml directly and restart"
+                .into(),
+        ));
+    }
+
+    if candidate.daemon.download_roots != current.daemon.download_roots
+        || candidate.daemon.http_bind != current.daemon.http_bind
+        || candidate.daemon.data_dir != current.daemon.data_dir
+    {
+        return Err(MonarrError::Policy(
+            "cannot modify daemon.download_roots, daemon.http_bind, or daemon.data_dir via runtime config patch; edit monarr-bt.toml directly and restart"
+                .into(),
+        ));
+    }
+    if candidate.bt.resume_dir != current.bt.resume_dir
+        || candidate.bt.listen_addr != current.bt.listen_addr
+    {
+        return Err(MonarrError::Policy(
+            "cannot modify bt.resume_dir or bt.listen_addr via runtime config patch; edit monarr-bt.toml directly and restart"
+                .into(),
+        ));
+    }
+    let proxy_probed = patch.pointer("/bt/proxy_url").is_some_and(|v| {
+        v.as_str() != Some("[REDACTED]") && !(v.is_null() && current.bt.proxy_url.is_none())
+    });
+    if candidate.bt.proxy_url != current.bt.proxy_url || proxy_probed {
+        return Err(MonarrError::Policy(
+            "cannot modify, clear, or probe bt.proxy_url via runtime config patch; edit monarr-bt.toml directly and restart"
+                .into(),
+        ));
+    }
+    let iface_probed = patch
+        .pointer("/bt/bind_interface")
+        .is_some_and(|v| v.as_str() != current.bt.bind_interface.as_deref());
+    if candidate.bt.bind_interface != current.bt.bind_interface || iface_probed {
+        return Err(MonarrError::Policy(
+            "cannot modify or clear bt.bind_interface via runtime config patch; edit monarr-bt.toml directly and restart"
+                .into(),
+        ));
+    }
+    if current.bt.ssrf_mitigation
+        && (!candidate.bt.ssrf_mitigation
+            || patch
+                .pointer("/bt/ssrf_mitigation")
+                .and_then(Value::as_bool)
+                == Some(false))
+    {
+        return Err(MonarrError::Policy(
+            "cannot weaken bt.ssrf_mitigation from true to false via runtime config patch; edit monarr-bt.toml directly and restart"
+                .into(),
+        ));
+    }
+    if candidate.bt.download_dir != current.bt.download_dir
+        || patch.pointer("/bt/download_dir").is_some()
+    {
+        let roots = candidate.effective_download_roots();
+        let resolved = validate_and_resolve_transfer_location(
+            &candidate.bt.download_dir.to_string_lossy(),
+            &roots,
+        )
+        .map_err(|e| {
+            MonarrError::Policy(format!(
+                "cannot set bt.download_dir outside configured download_roots via runtime config patch ({e}); edit monarr-bt.toml directly and restart"
+            ))
+        })?;
+        candidate.bt.download_dir = resolved;
+    }
+
+    if current.capmail.enabled
+        && (!candidate.capmail.enabled
+            || patch.pointer("/capmail/enabled").and_then(Value::as_bool) == Some(false))
+    {
+        return Err(MonarrError::Policy(
+            "cannot weaken capmail.enabled from true to false via runtime config patch; edit monarr-bt.toml directly and restart"
+                .into(),
+        ));
+    }
+    if candidate.capmail.trusted_approvers != current.capmail.trusted_approvers
+        || patch.pointer("/capmail/trusted_approvers").is_some()
+    {
+        return Err(MonarrError::Policy(
+            "modifying or clearing capmail.trusted_approvers via runtime config patch is forbidden; edit monarr-bt.toml directly and restart"
+                .into(),
+        ));
+    }
+    let cap_tok_changed = candidate
+        .capmail
+        .muddle_capability_token_json
+        .as_ref()
+        .map(|s| s.expose_secret())
+        != current
+            .capmail
+            .muddle_capability_token_json
+            .as_ref()
+            .map(|s| s.expose_secret());
+    let cap_tok_probed = patch
+        .pointer("/capmail/muddle_capability_token_json")
+        .is_some_and(|v| v.as_str() != Some("[REDACTED]"));
+    if cap_tok_changed || cap_tok_probed {
+        return Err(MonarrError::Policy(
+            "cannot modify, clear, or probe capmail.muddle_capability_token_json via runtime config patch; edit monarr-bt.toml directly and restart"
+                .into(),
+        ));
+    }
+    let cap_pubkey_probed = patch
+        .pointer("/capmail/muddle_server_pubkey_b64")
+        .is_some_and(|v| v.as_str() != current.capmail.muddle_server_pubkey_b64.as_deref());
+    if candidate.capmail.muddle_server_pubkey_b64 != current.capmail.muddle_server_pubkey_b64
+        || cap_pubkey_probed
+    {
+        return Err(MonarrError::Policy(
+            "cannot modify, clear, or probe capmail.muddle_server_pubkey_b64 via runtime config patch; edit monarr-bt.toml directly and restart"
+                .into(),
+        ));
+    }
+    let cap_url_probed = patch
+        .pointer("/capmail/muddle_base_url")
+        .is_some_and(|v| v.as_str() != current.capmail.muddle_base_url.as_deref());
+    if candidate.capmail.muddle_base_url != current.capmail.muddle_base_url || cap_url_probed {
+        return Err(MonarrError::Policy(
+            "cannot modify, clear, or probe capmail.muddle_base_url via runtime config patch; edit monarr-bt.toml directly and restart"
+                .into(),
+        ));
+    }
+    if current.capmail.require_remote_approval_for_destructive
+        && (!candidate.capmail.require_remote_approval_for_destructive
+            || patch
+                .pointer("/capmail/require_remote_approval_for_destructive")
+                .and_then(Value::as_bool)
+                == Some(false))
+    {
+        return Err(MonarrError::Policy(
+            "cannot weaken capmail.require_remote_approval_for_destructive from true to false via runtime config patch; edit monarr-bt.toml directly and restart"
+                .into(),
+        ));
+    }
+    if current.capmail.require_webauthn_for_approval
+        && (!candidate.capmail.require_webauthn_for_approval
+            || patch
+                .pointer("/capmail/require_webauthn_for_approval")
+                .and_then(Value::as_bool)
+                == Some(false))
+    {
+        return Err(MonarrError::Policy(
+            "cannot weaken capmail.require_webauthn_for_approval from true to false via runtime config patch; edit monarr-bt.toml directly and restart"
+                .into(),
+        ));
+    }
+    if !current.capmail.allow_private_endpoints
+        && (candidate.capmail.allow_private_endpoints
+            || patch
+                .pointer("/capmail/allow_private_endpoints")
+                .and_then(Value::as_bool)
+                == Some(true))
+    {
+        return Err(MonarrError::Policy(
+            "cannot weaken capmail.allow_private_endpoints from false to true via runtime config patch; edit monarr-bt.toml directly and restart"
                 .into(),
         ));
     }
@@ -516,13 +721,23 @@ impl ControlPlane for StandaloneBtControlPlane {
         self.config.read().await.to_redacted_json()
     }
 
+    async fn live_mcp_config(&self) -> Option<monarr_core::config::McpConfig> {
+        Some(self.config.read().await.mcp.clone())
+    }
+
     async fn patch_config(&self, patch: Value) -> Result<Value> {
         let mut guard = self.config.write().await;
         let mut candidate = guard.clone();
         candidate.apply_json_patch(&patch)?;
-        validate_config_patch_policy(&guard, &candidate, &patch)?;
+        validate_config_patch_policy(&guard, &mut candidate, &patch)?;
         let redacted = candidate.to_redacted_json()?;
+        *self.capmail_cfg.write().unwrap_or_else(|e| e.into_inner()) = candidate.capmail.clone();
         *guard = candidate;
+        self.bt.update_runtime_config(
+            guard.bt.download_dir.clone(),
+            guard.bt.max_peers_per_torrent,
+            guard.bt.blocked_trackers.clone(),
+        );
         Ok(redacted)
     }
 
@@ -578,7 +793,8 @@ impl ControlPlane for StandaloneBtControlPlane {
             } else {
                 req.save_path = None;
             }
-        } else if req.auto_tmm == Some(true) {
+        }
+        if req.auto_tmm == Some(true) {
             if let Some(ref cat_name) = req.category {
                 let trimmed = cat_name.trim();
                 if !trimmed.is_empty() {
@@ -645,6 +861,46 @@ impl ControlPlane for StandaloneBtControlPlane {
         self.require_bt_enabled()?;
         let parsed: TransferTuningPatch = serde_json::from_value(patch)
             .map_err(|e| MonarrError::Parse(format!("invalid transfer tune patch: {e}")))?;
+        if parsed.category.is_some() || parsed.auto_tmm == Some(true) {
+            let detail = self.bt.inspect_transfer(info_hash).await?;
+            let effective_auto_tmm = parsed.auto_tmm.unwrap_or(detail.auto_tmm);
+            if effective_auto_tmm {
+                let effective_cat = match parsed.category.as_deref() {
+                    Some(raw) => {
+                        let trimmed = raw.trim();
+                        if trimmed.is_empty() {
+                            None
+                        } else {
+                            Some(trimmed.to_string())
+                        }
+                    }
+                    None => detail
+                        .info
+                        .category
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned),
+                };
+                let download_roots = self.config.read().await.effective_download_roots();
+                if let Some(cat_name) = effective_cat {
+                    if let Ok(cats) = self.bt.list_categories().await {
+                        if let Some(cat) = cats.into_iter().find(|c| c.name == cat_name) {
+                            let _ = validate_and_resolve_transfer_location(
+                                &cat.save_path,
+                                &download_roots,
+                            )?;
+                        }
+                    }
+                } else {
+                    let dl_dir = self.config.read().await.bt.download_dir.clone();
+                    let _ = validate_and_resolve_transfer_location(
+                        &dl_dir.to_string_lossy(),
+                        &download_roots,
+                    )?;
+                }
+            }
+        }
         self.bt.tune_transfer(info_hash, &parsed).await?;
         Ok(json!({ "ok": true, "info_hash": info_hash }))
     }
@@ -721,8 +977,8 @@ impl ControlPlane for StandaloneBtControlPlane {
 
     async fn ban_transfer_peers(&self, peers: Vec<String>) -> Result<Value> {
         self.require_bt_enabled()?;
-        self.bt.ban_peers(&peers).await?;
-        Ok(json!({ "ok": true, "banned_count": peers.len() }))
+        let count = self.bt.ban_peers_counted(&peers).await?;
+        Ok(json!({ "ok": true, "banned_count": count }))
     }
 
     async fn transfer_global_limits(&self, update: Option<Value>) -> Result<Value> {

@@ -19,6 +19,10 @@ workspace = true
 name = "monarr-bt"
 path = "src/main.rs"
 
+[features]
+default = []
+bt-public-bench = ["monarr-bt/bt-public-discovery"]
+
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
@@ -28,6 +32,7 @@ chrono.workspace = true
 clap.workspace = true
 hex.workspace = true
 monarr-bt = { workspace = true, default-features = false }
+monarr-capmail.workspace = true
 monarr-core.workspace = true
 monarr-db.workspace = true
 monarr-kernel.workspace = true
@@ -46,6 +51,7 @@ toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 url.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(target_env = "musl")'.dependencies]
 mimalloc = { version = "0.1", default-features = false }
